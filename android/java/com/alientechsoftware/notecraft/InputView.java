@@ -52,6 +52,8 @@ final class InputView extends View {
 
     private boolean wanted;
     private int generation;
+    /** The connection the keyboard holds now, so its last composing text can be committed. */
+    private Connection connection;
     private int showTries;
     /** Shows the keyboard again when a show came before the keyboard was ready for it. */
     private final Runnable showAgain = this::showKeyboard;
@@ -80,7 +82,8 @@ final class InputView extends View {
         out.initialSelStart = 0;
         out.initialSelEnd = 0;
         generation++;
-        return new Connection(this, generation);
+        connection = new Connection(this, generation);
+        return connection;
     }
 
     private InputMethodManager keyboard() {
@@ -89,10 +92,11 @@ final class InputView extends View {
 
     void setKeyboard(boolean shown) {
         InputMethodManager keyboard = keyboard();
-        if (keyboard == null) {
-            return;
-        }
         if (shown) {
+            // A Show posted by the previous frame can arrive after focus loss.
+            if (keyboard == null || !hasWindowFocus()) {
+                return;
+            }
             if (!wanted || !hasFocus()) {
                 wanted = true;
                 requestFocus();
@@ -104,8 +108,10 @@ final class InputView extends View {
             wanted = false;
             generation++;
             removeCallbacks(showAgain);
-            keyboard.hideSoftInputFromWindow(getWindowToken(), 0);
-            keyboard.restartInput(this);
+            if (keyboard != null) {
+                keyboard.hideSoftInputFromWindow(getWindowToken(), 0);
+                keyboard.restartInput(this);
+            }
         }
     }
 
@@ -135,6 +141,19 @@ final class InputView extends View {
         }
     }
 
+    /**
+     * The window is losing focus (the app is leaving the screen). Commits what the keyboard is
+     * still composing, while the connection is live, then hides the keyboard. Only this path
+     * keeps composing text: an ordinary hide, such as a tap outside the field, still drops it, so
+     * it cannot reach a later editor.
+     */
+    void leaving() {
+        if (wanted && connection != null) {
+            connection.finishComposingText();
+        }
+        setKeyboard(false);
+    }
+
     /** The caret moved: start the keyboard afresh, and show it again if it was put away. */
     void reset() {
         InputMethodManager keyboard = keyboard();
@@ -157,6 +176,14 @@ final class InputView extends View {
                 PENDING.append(SEPARATOR);
             }
             PENDING.append(kind).append(payload.replace(SEPARATOR, ' '));
+            signalled = true;
+            LOCK.notifyAll();
+        }
+    }
+
+    /** Wakes the window for something other than the keyboard, such as a drop. */
+    static void wake() {
+        synchronized (LOCK) {
             signalled = true;
             LOCK.notifyAll();
         }

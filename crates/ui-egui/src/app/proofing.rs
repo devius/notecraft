@@ -57,6 +57,10 @@ pub(super) enum Lookup {
 impl NoteCraftApp {
     /// Review > Spelling (F7): opens the pane, checking the page, or closes it.
     pub(super) fn toggle_spelling(&mut self) {
+        if self.prefer_navigation && self.spelling.is_some() {
+            self.prefer_navigation = false;
+            return;
+        }
         if self.spelling.take().is_some() {
             return;
         }
@@ -64,6 +68,7 @@ impl NoteCraftApp {
             self.say(crate::tl_id!("ui.open_a_page_first"));
             return;
         };
+        self.prefer_navigation = false;
         self.spelling = Some(SpellingPane { page, seen: Default::default(), found: Found::default(), current: 0 });
         self.refresh_spelling();
         let message = self.spelling_summary();
@@ -136,11 +141,13 @@ impl NoteCraftApp {
     /// The page's menu entries for the word at the caret, when the pane is open and that word is
     /// one of those spelt wrong (issue #276).
     pub(super) fn spell_menu(&mut self) -> Option<SpellMenu> {
+        self.refresh_spelling();
         let pane = self.spelling.as_ref()?;
-        let ((block, cell, start, end), word) = self.caret_word()?;
-        pane.found.places.iter().find(|p| p.block == block && p.cell == cell && p.start == start && p.end == end)?;
-        let suggestions = self.proofing.proofer().suggest(&word, 5);
-        Some(SpellMenu { place: (block, cell, start, end), word, suggestions })
+        let ((block, cell, start, end), _) = self.caret_word()?;
+        // The proofing language can join hyphenated parts into one reported word.
+        let found = pane.found.places.iter().find(|p| p.block == block && p.cell == cell && p.start <= start && end <= p.end)?;
+        let suggestions = self.proofing.proofer().suggest(&found.word, 5);
+        Some(SpellMenu { place: (block, cell, found.start, found.end), word: found.word.clone(), suggestions })
     }
 
     /// Puts `with` in place of the words at `at`, when they are still `expected` there. One step
@@ -307,7 +314,7 @@ impl NoteCraftApp {
         let ctx = ui.ctx().clone();
         self.refresh_spelling();
         self.publish_spell_marks(&ctx);
-        if self.spelling.is_none() {
+        if self.prefer_navigation || self.spelling.is_none() {
             return;
         }
         let summary = self.spelling_summary();
@@ -325,7 +332,7 @@ impl NoteCraftApp {
         let panel = if self.compact {
             egui::Panel::right("spelling-compact").resizable(false).exact_size(ui.available_width())
         } else {
-            egui::Panel::right("spelling").resizable(true).default_size(300.0).size_range(240.0..=600.0)
+            egui::Panel::right("spelling").resizable(true).default_size(300.0).size_range(240.0..=(ui.available_width() - 324.0).clamp(240.0, 600.0))
         };
         panel.show(ui, |ui| {
             ui.add_space(4.0);
@@ -452,6 +459,10 @@ impl NoteCraftApp {
 
     /// Review > Thesaurus (Shift+F7): opens the thesaurus on the word at the caret, or closes it.
     pub(super) fn toggle_thesaurus(&mut self) {
+        if self.prefer_navigation && self.thesaurus.is_some() {
+            self.prefer_navigation = false;
+            return;
+        }
         if self.thesaurus.take().is_some() {
             return;
         }
@@ -463,6 +474,7 @@ impl NoteCraftApp {
             Some((place, word)) => (Some(place), word),
             None => (None, String::new()),
         };
+        self.prefer_navigation = false;
         self.thesaurus = Some(ThesaurusPane { page, place, query, looked: None, focus: true });
         self.look_up_thesaurus();
     }
@@ -502,6 +514,9 @@ impl NoteCraftApp {
         if self.thesaurus.as_ref().is_some_and(|p| self.editor.as_ref().is_none_or(|ed| ed.dir != p.page)) {
             self.thesaurus = None;
         }
+        if self.prefer_navigation {
+            return;
+        }
         let Some(pane) = self.thesaurus.as_mut() else { return };
         let tokens = self.tokens;
         let (mut close, mut look, mut insert, mut open) = (false, None::<String>, None::<String>, false);
@@ -510,7 +525,7 @@ impl NoteCraftApp {
         let panel = if self.compact {
             egui::Panel::right("thesaurus-compact").resizable(false).exact_size(ui.available_width())
         } else {
-            egui::Panel::right("thesaurus").resizable(true).default_size(280.0).size_range(220.0..=560.0)
+            egui::Panel::right("thesaurus").resizable(true).default_size(280.0).size_range(220.0..=(ui.available_width() - 324.0).clamp(220.0, 560.0))
         };
         panel.show(ui, |ui| {
             ui.add_space(4.0);

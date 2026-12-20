@@ -6,11 +6,10 @@ you can collect diagnostic logs locally and attach them to an issue or feedback 
 
 ## Choose a diagnostics level
 
-Open **File**, then **Options**. Under **Local diagnostics and usage**, you can see the
-current recording level, the active session identifier, and the folder where session
-data is stored.
-
-![Local diagnostics and usage controls in NoteCraft Options](options-diagnostics.png)
+Open **File > Options > Privacy and diagnostics**. Under **Local diagnostics and usage**,
+**This session** shows the active collection level. When a session exists, the current
+session identifier and folder identify the data available for export. **Next launch**
+controls collection after restarting NoteCraft.
 
 Five levels are available:
 
@@ -25,8 +24,8 @@ Five levels are available:
 To troubleshoot a problem:
 
 1. Open **File**, then **Options**.
-2. Set **Level** to `debug`.
-3. Return to your notebook and repeat the action that failed.
+2. Under **Privacy and diagnostics**, set **Next launch** to **Debug**.
+3. Restart NoteCraft. Check **This session**, then repeat the action that failed.
 4. Return to **File** -> **Options** to export the log.
 
 ## Export session diagnostics (ZIP)
@@ -35,8 +34,8 @@ The **Options** page provides three buttons for session data:
 
 - **Export current session ZIP**: prompts you for a save location and packages the
   active session into a `.zip` file named `notecraft-<session-id>-telemetry.zip`.
-  Exporting moves the session data into the archive and removes the exported folder
-  from disk.
+  Exporting copies the session into the archive and leaves the session folder where it
+  is: NoteCraft is still writing to it. Use **Clear telemetry** to delete it.
 - **Open telemetry folder**: opens the diagnostics directory in your file manager.
 - **Clear telemetry**: deletes existing local session folders when you want to free disk
   space.

@@ -13,7 +13,8 @@ at 07:00 UTC, which is midnight Mountain Standard Time. While daylight time is i
 One run:
 
 1. Stops, and releases nothing, when no commit reached `main` since the last release.
-2. Stops with an error when CI on `main`'s newest commit is not green.
+2. Stops with an error when CI on `main`'s newest commit is not green. CI that has not started or not finished
+   is waited for, up to 75 minutes, so a merge just before the run does not fail the night (issue #834).
 3. Takes the next patch after the highest published version (0.0.30 becomes 0.0.31). When no
    published version exists, it uses the workspace version as the starting point. If `main` already
    has the selected version, the workflow tags that CI-checked commit. Otherwise, it runs
@@ -68,8 +69,13 @@ One run:
   job's `permissions` block can still ask for more. Do not broaden the default for all
   workflows to fix one job.
 - No tag ruleset may block `github-actions[bot]` from creating `v*` tags.
-- Nothing is signed. When signing secrets are added (see Signing below), the nightly needs a change
-  to use them.
+- For macOS Developer ID signing, configure the protected environment described in the
+  [macOS packaging guide](../packaging/OSX/README.md#signing-and-secret-handling).
+  If Apple is still processing the DMG when the wait runs out, the job does not fail: it
+  [ships the signed DMG without a stapled ticket](../packaging/OSX/README.md#resume-a-pending-notarization)
+  and adds a warning to the job summary. Nothing needs re-running; Gatekeeper finds the ticket
+  online once Apple accepts. If the job fails for another reason, re-run the failed job in the
+  original run: it checks the saved submissions and sends the same signed DMG again.
 
 ## Versions
 

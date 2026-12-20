@@ -82,14 +82,20 @@ fn font_row(ui: &mut Ui, name: &str, current: bool, preview: bool, wanted: &mut 
     let row = if preview {
         ui.horizontal(|ui| {
             ui.set_min_height(height);
-            ui.add_space(INDENT);
+            let family = crate::fonts::named_family(name);
+            let font = egui::FontId::new(13.0, family);
+            let (sample, _) = ui.allocate_exact_size(egui::vec2(INDENT, height), egui::Sense::hover());
+            if ui.is_rect_visible(sample) && ui.ctx().fonts_mut(|f| f.definitions().families.contains_key(&font.family) && f.has_glyphs(&font, "Aa"))
+            {
+                ui.painter_at(sample).text(sample.center(), egui::Align2::CENTER_CENTER, "Aa", font, ui.visuals().text_color());
+            }
             // As wide as the list leaves it, a name too long for it cut short with an ellipsis
             // rather than widening the list (issue #506).
-            ui.add_sized(egui::vec2(ui.available_width(), height), egui::Button::selectable(current, name_text(ui, name, preview)).truncate())
+            ui.add_sized(egui::vec2(ui.available_width(), height), egui::Button::selectable(current, name).truncate())
         })
         .inner
     } else {
-        ui.add_sized(egui::vec2(ui.available_width(), height), egui::Button::selectable(current, name_text(ui, name, preview)).truncate())
+        ui.add_sized(egui::vec2(ui.available_width(), height), egui::Button::selectable(current, name).truncate())
     };
     if preview && ui.is_rect_visible(row.rect) {
         wanted.push(name.to_owned());
@@ -98,19 +104,6 @@ fn font_row(ui: &mut Ui, name: &str, current: bool, preview: bool, wanted: &mut 
         row.scroll_to_me(Some(Align::Center));
     }
     row
-}
-
-/// The text of one list row: the name, drawn in its own font when `preview` is on and that font
-/// is already registered. A font that is not registered yet draws in the interface font.
-fn name_text(ui: &Ui, name: &str, preview: bool) -> egui::RichText {
-    let text = egui::RichText::new(name);
-    if preview {
-        let family = crate::fonts::named_family(name);
-        if ui.ctx().fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
-            return text.family(family);
-        }
-    }
-    text
 }
 
 /// Shows the combo box and returns what was chosen this frame.
@@ -168,9 +161,19 @@ pub fn show(ui: &mut Ui, text: Color32, spec: Spec<'_>) -> Outcome {
     }
     let enabled = ui.is_enabled();
     value_box.widget_info(|| WidgetInfo::labeled(WidgetType::TextInput, enabled, spec.box_label));
+    // Whether the box's text was typed in since it took the keyboard (issue #1051). Only typed
+    // text is applied when it lets the keyboard go: a box that took the keyboard back for a frame
+    // after Enter once lost it again holding the size shown before, and applied that old size
+    // over the one just chosen (24 typed, 11 kept, with part of a line selected).
+    let edited_id = spec.id.with("edited");
+    if value_box.gained_focus() {
+        ui.data_mut(|d| d.insert_temp(edited_id, false));
+    }
     if value_box.changed() {
         highlight = 0;
+        ui.data_mut(|d| d.insert_temp(edited_id, true));
     }
+    let edited: bool = ui.data(|d| d.get_temp(edited_id)).unwrap_or(false);
     // Typing lists the matches while the box has focus and its text is not the shown value.
     // A press on a row of the typed list takes focus from the box. The list must keep its matches
     // until the button is released, or the row under the pointer changes before the click lands.
@@ -253,10 +256,11 @@ pub fn show(ui: &mut Ui, text: Color32, spec: Spec<'_>) -> Outcome {
                 (true, false, None, _) => None,
                 _ => Some(typed.trim().to_owned()),
             };
-            if let Some(value) = value.filter(|value| value != spec.shown && (spec.accept)(value)) {
+            if let Some(value) = value.filter(|value| edited && value != spec.shown && (spec.accept)(value)) {
                 how = "typed";
                 outcome.chosen = Some(value);
             }
+            ui.data_mut(|d| d.insert_temp(edited_id, false));
         }
     }
     if !value_box.has_focus() && !keep_typing {
@@ -400,7 +404,11 @@ pub fn show(ui: &mut Ui, text: Color32, spec: Spec<'_>) -> Outcome {
             crate::fonts::ensure_page_fonts(ui.ctx(), &names);
         }
         list_rect = Some(list.response.rect);
-        if !typing && ui.input(|i| i.pointer.any_click()) && !list.response.hovered() && !arrow.hovered() {
+        if !typing
+            && let Some(pos) = ui.input(|i| i.pointer.any_click().then(|| i.pointer.interact_pos()).flatten())
+            && !list.response.rect.contains(pos)
+            && !arrow.rect.contains(pos)
+        {
             open = false;
         }
     }
@@ -424,6 +432,11 @@ pub fn show(ui: &mut Ui, text: Color32, spec: Spec<'_>) -> Outcome {
         );
     }
     outcome
+}
+
+/// Bounds of a combo's open list, which can extend beyond its parent toolbar.
+pub(crate) fn list_rect(ctx: &egui::Context, id: Id) -> Option<Rect> {
+    ctx.data(|d| d.get_temp(id.with("list-rect")))
 }
 
 #[cfg(test)]

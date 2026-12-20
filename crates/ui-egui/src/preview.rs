@@ -82,10 +82,507 @@ fn decode_asset_component(raw: &str) -> Cow<'_, str> {
 /// apart and a replaced picture is drawn anew.
 /// A picture's last change, where the platform reports one. The browser build's file shim has no
 /// modification time, so there the stamp is the size alone.
-/// The number column of a numbered code block: each line's number and a bar after it, one line per
-/// line of code. The bar is the separator the owner asked for (SUP-004).
-pub(crate) fn line_numbers(lines: usize) -> String {
-    (1..=lines).map(|n| format!("{n} |")).collect::<Vec<_>>().join("\n")
+/// One line's number in the number column of a numbered code block, with a bar after it, the
+/// separator the owner asked for (SUP-004).
+pub(crate) fn line_number(n: usize) -> String {
+    format!("{n} |")
+}
+
+/// The number column beside numbered code, one number for each line of `text`, at the code's
+/// own line height so each number sits on its line. The finished block and the block being
+/// written in (pageedit.rs) both draw it, so the code does not move sideways when the caret
+/// arrives (#898).
+pub(crate) fn code_numbers(ui: &mut Ui, code: &egui::Galley, t: &Tokens, style: &CodeStyle) -> egui::Response {
+    let font = FontId::monospace(style.font.size);
+    let line_height = style.line_height(ui);
+    let mut job = LayoutJob::default();
+    let format = egui::TextFormat { font_id: font, color: t.muted, line_height: Some(line_height), ..Default::default() };
+    job.append(&numbers_for_rows(code), 0.0, format);
+    job.halign = egui::Align::LEFT;
+    ui.label(job)
+}
+
+/// The number column's text for code laid out as `code`: each line's number on its first row
+/// (`line_number`), and \u{21aa} on the rows a long line wrapped onto (#898).
+pub fn numbers_for_rows(code: &egui::Galley) -> String {
+    let mut rows = Vec::with_capacity(code.rows.len());
+    let mut line = 1;
+    let mut starts_a_line = true;
+    for row in &code.rows {
+        rows.push(if starts_a_line {
+            line += 1;
+            line_number(line - 1)
+        } else {
+            "\u{21aa}".to_string()
+        });
+        starts_a_line = row.ends_with_newline;
+    }
+    rows.join("\n")
+}
+
+/// The width code is laid out to in a block `width` wide: all of it when long lines wrap, less
+/// the number column if there is one, and no limit when they scroll (#898).
+pub fn code_wrap_width(ui: &Ui, text: &str, numbered: bool, wrap: bool, size: f32, width: f32) -> f32 {
+    if !wrap {
+        return f32::INFINITY;
+    }
+    if !numbered {
+        return width;
+    }
+    let widest = line_number(text.split('\n').count());
+    let numbers = ui.fonts_mut(|f| f.layout_no_wrap(widest, FontId::monospace(size), egui::Color32::WHITE)).size().x;
+    (width - numbers - ui.spacing().item_spacing.x).max(40.0)
+}
+
+/// The code's part of the block: as it is when long lines wrap, or in a strip that scrolls
+/// sideways, its end edge fading while there is more, when they don't (#898). The finished block
+/// and the block being written in both put their code in here, under the same id, so it is
+/// scrolled the same in both.
+pub fn code_body<R>(ui: &mut Ui, block: usize, wrap: bool, t: &Tokens, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if wrap {
+        return add(ui);
+    }
+    let out = egui::ScrollArea::horizontal().id_salt(("code-scroll", block)).auto_shrink([false, true]).show(ui, add);
+    let (offset, content, view) = (out.state.offset().x, out.content_size.x, out.inner_rect);
+    if content - offset > view.width() + 0.5 {
+        // The end edge fades into the card: there is more of the line to scroll to.
+        let fade = 28.0_f32.min(view.width() / 4.0);
+        let rect = egui::Rect::from_min_max(egui::pos2(view.right() - fade, view.top()), view.right_bottom());
+        let clear = egui::Color32::from_rgba_unmultiplied(t.code_bg.r(), t.code_bg.g(), t.code_bg.b(), 0);
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(rect.left_top(), clear);
+        mesh.colored_vertex(rect.right_top(), t.code_bg);
+        mesh.colored_vertex(rect.right_bottom(), t.code_bg);
+        mesh.colored_vertex(rect.left_bottom(), clear);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
+    }
+    out.inner
+}
+
+/// The marks the code block's header row draws as text: Copy's tick. They must be in the bundled
+/// fonts (see `code_glyph_tests`); the chip's drop-down chevron is painted, since no bundled face
+/// has one.
+pub const CODE_HEADER_MARKS: &[&str] = &["\u{2713}"];
+/// The mark the number column draws on the rows a long line wrapped onto.
+pub const CODE_NUMBER_MARKS: &[&str] = &["\u{21aa}"];
+
+/// A change asked for from a code block's header row (#898).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeEdit {
+    /// The fence's language, without the numbers mark; empty for plain text.
+    Language(String),
+    /// Line numbers on or off.
+    Numbered(bool),
+    /// Long lines wrap (true) or scroll (false), on this device.
+    Wrap(bool),
+}
+
+/// The languages the code block's picker lists (#898): the name written in the fence, and the
+/// name shown, in the order shown. Any other name can be typed in its filter box, since a fence
+/// can name anything.
+pub const CODE_LANGUAGES: &[(&str, &str)] = &[
+    ("c", "C"),
+    ("csharp", "C#"),
+    ("cpp", "C++"),
+    ("css", "CSS"),
+    ("go", "Go"),
+    ("html", "HTML"),
+    ("java", "Java"),
+    ("javascript", "JavaScript"),
+    ("json", "JSON"),
+    ("kotlin", "Kotlin"),
+    ("lua", "Lua"),
+    ("markdown", "Markdown"),
+    ("mermaid", "Mermaid"),
+    ("php", "PHP"),
+    ("python", "Python"),
+    ("ruby", "Ruby"),
+    ("rust", "Rust"),
+    ("bash", "Shell"),
+    ("sql", "SQL"),
+    ("svg", "SVG"),
+    ("swift", "Swift"),
+    ("toml", "TOML"),
+    ("typescript", "TypeScript"),
+    ("xml", "XML"),
+    ("yaml", "YAML"),
+];
+
+/// What the code block picker's filter `typed` leaves: Plain text (as "") when it matches, then
+/// the listed languages containing it, and last the typed name itself when no listed language
+/// is exactly it.
+pub fn code_language_choices(typed: &str, plain_text: &str) -> Vec<(String, bool)> {
+    let typed = typed.trim().to_lowercase();
+    let mut out = Vec::new();
+    if typed.is_empty() || plain_text.to_lowercase().contains(&typed) {
+        out.push((String::new(), false));
+    }
+    let matches = |(fence, name): &&(&str, &str)| fence.contains(typed.as_str()) || name.to_lowercase().contains(typed.as_str());
+    out.extend(CODE_LANGUAGES.iter().filter(matches).map(|(fence, _)| (fence.to_string(), false)));
+    let listed = CODE_LANGUAGES.iter().any(|(fence, name)| *fence == typed || name.to_lowercase() == typed);
+    if !typed.is_empty() && !listed && fence_language_ok(&typed) {
+        out.push((typed, true));
+    }
+    out
+}
+
+/// Whether a code fence can hold `name` as its language and read it back the same: no spaces,
+/// which end it, no backticks, which would change the fence itself, not the mark for numbered
+/// lines at its start, which would number the block, and not `diagram`, which an HTML page
+/// writes for Mermaid and so reads back as a diagram (CodeRabbit on #926).
+pub fn fence_language_ok(name: &str) -> bool {
+    !name.contains(|c: char| c == '`' || c.is_whitespace())
+        && !name.starts_with(notecraft_formats::markdown::NUMBERED)
+        && !name.eq_ignore_ascii_case("diagram")
+}
+
+/// Whether a code block's fence language, numbered or not, makes it a Mermaid diagram.
+pub(crate) fn is_diagram(lang: &str) -> bool {
+    notecraft_formats::markdown::code_lang(lang).1 == "mermaid"
+}
+
+/// The name the picker shows for a fence language it lists, as "C++" for `cpp`.
+pub fn code_language_name(fence: &str) -> Option<&'static str> {
+    CODE_LANGUAGES.iter().find(|(f, _)| f.eq_ignore_ascii_case(fence)).map(|(_, name)| *name)
+}
+
+/// Where the finished code blocks' code was drawn this pass: the part on screen (a long line
+/// scrolled sideways shows only some of it), where the code's first character is, and its
+/// layout. A click on a finished code block finds its character here (`drawn_code_char`).
+#[derive(Clone, Default)]
+struct DrawnCode {
+    pass: u64,
+    code: Vec<(egui::Id, egui::Rect, egui::Pos2, std::sync::Arc<egui::Galley>)>,
+}
+
+fn drawn_code_id() -> egui::Id {
+    egui::Id::new("drawn-code")
+}
+
+fn note_drawn_code(ui: &Ui, block: egui::Id, rect: egui::Rect, galley: std::sync::Arc<egui::Galley>) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let visible = rect.intersect(ui.clip_rect());
+    ui.data_mut(|d| {
+        let drawn = d.get_temp_mut_or_default::<DrawnCode>(drawn_code_id());
+        if drawn.pass != pass {
+            *drawn = DrawnCode { pass, code: Vec::new() };
+        }
+        drawn.code.push((block, visible, rect.min, galley));
+    });
+}
+
+/// The character that `pos` is on in the finished code block `block` (its response's id) drawn
+/// this pass or the last, by the code as it was drawn: past its header and number column, and
+/// scrolled. A press beside the code (on the numbers, say) goes to the nearest character on that
+/// row. `block_rect` is only checked as a guard: blocks are told apart by id, since boxes can
+/// overlap (CodeRabbit on #926).
+pub(crate) fn drawn_code_char(ctx: &egui::Context, block: egui::Id, block_rect: egui::Rect, pos: egui::Pos2) -> Option<usize> {
+    let drawn = ctx.data(|d| d.get_temp::<DrawnCode>(drawn_code_id()))?;
+    if drawn.pass + 1 < ctx.cumulative_pass_nr() {
+        return None;
+    }
+    let (_, visible, origin, galley) =
+        drawn.code.iter().rev().find(|(id, visible, _, _)| *id == block && visible.is_positive() && block_rect.intersects(*visible))?;
+    let at = pos.clamp(visible.min, visible.max);
+    Some(galley.cursor_from_pos(at - *origin).index.0)
+}
+
+/// Whether long lines in code blocks wrap on this device (#898): kept by the app and handed
+/// to the page each frame under this id.
+pub fn code_wrap_id() -> egui::Id {
+    egui::Id::new("code-blocks-wrap")
+}
+
+pub fn code_wrap(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(code_wrap_id())).unwrap_or(false)
+}
+
+/// A primary press landed in `rect` this frame, where it can be seen and nothing lies over it:
+/// not a popup such as another block's language picker (CodeRabbit on #926).
+fn pressed_on(ui: &Ui, rect: egui::Rect) -> bool {
+    let Some(at) = ui.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten()) else {
+        return false;
+    };
+    ui.is_enabled() && rect.contains(at) && ui.clip_rect().contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id())
+}
+
+/// Keep a single named checkbox in both the read and edit paths. The task text
+/// is already painted independently so drawing a second copy would move the caret.
+pub(crate) fn task_box(ui: &mut Ui, block: &Block, done: bool, live: bool, tokens: &Tokens) -> Option<bool> {
+    let mut checked = done;
+    let response = ui.add_enabled(live, egui::Checkbox::without_text(&mut checked));
+    // The caret projection replaces an image with U+FFFC. The span keeps its alt text.
+    let text: String = match block {
+        Block::Item { spans, .. } => spans.iter().map(|span| span.text.as_str()).collect(),
+        _ => String::new(),
+    };
+    let name = if text.trim().is_empty() { crate::tl_id!("ui.to_do_2") } else { text.trim() };
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(name));
+    let ink = crate::theme::readable_on(tokens.muted, tokens.editor, 3.0, crate::theme::luminance(tokens.editor) < 0.18);
+    let stroke = if response.has_focus() || response.hovered() { Stroke::new(2.0, tokens.text) } else { Stroke::new(1.0, ink) };
+    let size = response.rect.size().min_elem();
+    let rect = egui::Rect::from_center_size(response.rect.center(), vec2(size, size));
+    ui.painter().rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
+    response.changed().then_some(checked)
+}
+
+/// A small on/off switch, named and reporting its state to screen readers.
+fn code_switch(ui: &mut Ui, on: bool, label: &str, t: &Tokens) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(180.0), 24.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CheckBox, ui.is_enabled(), on, label));
+    let painter = ui.painter();
+    painter.text(rect.left_center(), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.0), t.text);
+    let track = egui::Rect::from_center_size(rect.right_center() - egui::vec2(18.0, 0.0), egui::vec2(32.0, 16.0));
+    painter.rect_filled(track, 8.0, if on { t.accent } else { crate::theme::mix(t.code_bg, t.text, 0.25) });
+    let knob = if on { track.right_center() - egui::vec2(8.0, 0.0) } else { track.left_center() + egui::vec2(8.0, 0.0) };
+    painter.circle_filled(knob, 6.0, egui::Color32::WHITE);
+    if resp.has_focus() {
+        painter.rect_stroke(track.expand(2.0), 10.0, ui.visuals().selection.stroke, egui::StrokeKind::Outside);
+    }
+    resp.clicked()
+}
+
+/// The row above a code block's code (issue #898): a chip with its language, which opens a
+/// picker, and a Copy button. The block being written in (pageedit.rs) draws the same row, so
+/// the block keeps its look when the caret arrives in it. On a right-to-left page the row reads
+/// from the right; the code itself always reads from the left.
+///
+/// `block` is the block's place on the page, which keeps the picker open when the caret moves
+/// in or out of the block. Returns what the picker changed, and whether the press was on the row's
+/// controls rather than the code.
+#[allow(clippy::too_many_arguments)]
+pub fn code_header(
+    ui: &mut Ui,
+    block: usize,
+    language: &str,
+    numbered: bool,
+    text: &str,
+    t: &Tokens,
+    zoom: f32,
+    rtl: bool,
+    // Whether the page can be changed here; where it is only read, the picker offers only Wrap
+    // long lines, which is the device's (CodeRabbit on #926).
+    editable: bool,
+) -> (Option<CodeEdit>, bool) {
+    let copy_id = egui::Id::new(("code-copy", block));
+    let picker_id = egui::Id::new(("code-language-picker", block));
+    let mut edit = None;
+    let mut hit = false;
+    let row = if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+    let plain_text = crate::tl_id!("ui.plain_text");
+    // One row high: a horizontal layout given the rest of the block would centre its buttons
+    // in all of it.
+    let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y.max(18.0 * zoom));
+    ui.allocate_ui_with_layout(row_size, row, |ui| {
+        ui.set_width(ui.available_width());
+        // The chip: the language and a mark that says it opens a list.
+        let name = if language.is_empty() { plain_text.to_string() } else { language.to_string() };
+        // Drawn by hand, the name then a chevron like the ribbon's drop-down arrows: no bundled
+        // face has a drop-down triangle, and a layout drops spaces left at a line's end.
+        let galley = ui.painter().layout_no_wrap(name.clone(), egui::FontId::proportional(12.0 * zoom), t.muted);
+        // The name starts where the code does; the chevron sits a little way after it.
+        let (left, right, pad_y) = (1.0 * zoom, 3.0 * zoom, 2.0 * zoom);
+        let arrow = 16.0 * zoom;
+        let size = egui::vec2(left + galley.size().x + arrow + right, galley.size().y + 2.0 * pad_y);
+        let (rect, chip) = ui.allocate_exact_size(size, egui::Sense::click());
+        if chip.hovered() {
+            ui.painter().rect_filled(rect, 4.0 * zoom, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        ui.painter().galley(rect.min + egui::vec2(left, pad_y), galley, t.muted);
+        let at = egui::pos2(rect.right() - right - 4.0 * zoom, rect.center().y);
+        ui.painter().add(egui::Shape::line(
+            vec![at + egui::vec2(-3.5, -1.5) * zoom, at + egui::vec2(0.0, 2.0) * zoom, at + egui::vec2(3.5, -1.5) * zoom],
+            egui::Stroke::new(1.2 * zoom, t.muted),
+        ));
+        let chip = chip.on_hover_text(crate::tl_id!("ui.change_the_code_language"));
+        let chip_name = crate::i18n::format_message_id("ui.change_language", &[("language", &name)]);
+        chip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &chip_name));
+        // The block's own click area is laid over its contents once they are drawn, and takes
+        // the click; the press on the row's buttons is read from the pointer as well.
+        let chip_pressed = chip.clicked() || pressed_on(ui, chip.rect);
+        if chip_pressed {
+            hit = true;
+            let open = ui.data(|d| d.get_temp::<bool>(picker_id)).unwrap_or(false);
+            ui.data_mut(|d| {
+                d.insert_temp(picker_id, !open);
+                d.insert_temp(picker_id.with("filter"), String::new());
+                d.insert_temp(picker_id.with("fresh"), true);
+            });
+        }
+        // Copy, at the row's other end.
+        let other_end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+        ui.with_layout(other_end, |ui| {
+            // "✓ Copied" for a moment after the click, then Copy again.
+            let now = ui.input(|i| i.time);
+            let copied = ui.data(|d| d.get_temp::<f64>(copy_id)).is_some_and(|at| now - at < 2.0);
+            let (label, colour) =
+                if copied { (format!("\u{2713} {}", crate::tl_id!("ui.copied")), t.ok) } else { (crate::tl_id!("ui.copy").to_string(), t.muted) };
+            let button = egui::Button::new(RichText::new(&label).size(12.0 * zoom).color(colour)).frame(false).small();
+            let resp = ui.add(button).on_hover_text(crate::tl_id!("ui.copy_the_code"));
+            // Named for what it copies, apart from the other Copy buttons; once it has copied,
+            // its name says so, which screen readers read out.
+            let copy_name = if copied { label.clone() } else { crate::tl_id!("ui.copy_the_code").to_string() };
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &copy_name));
+            if resp.clicked() || pressed_on(ui, resp.rect) {
+                hit = true;
+                ui.ctx().copy_text(text.trim_end_matches('\n').to_string());
+                ui.data_mut(|d| d.insert_temp(copy_id, now));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(2100));
+            }
+        });
+        if ui.data(|d| d.get_temp::<bool>(picker_id)).unwrap_or(false) {
+            edit = language_picker(ui, picker_id, &chip, language, numbered, t, rtl, chip_pressed, editable);
+        }
+    });
+    // The row's divider, a hairline as faint as the card's edge.
+    let width = ui.available_width();
+    let (line, _) = ui.allocate_exact_size(egui::vec2(width, 5.0 * zoom), egui::Sense::hover());
+    ui.painter().hline(line.x_range(), line.center().y, egui::Stroke::new(1.0, crate::theme::mix(t.code_bg, t.text, 0.10)));
+    // Where the page is only read, nothing but Wrap leaves here, whatever the picker did.
+    if !editable && !matches!(edit, Some(CodeEdit::Wrap(_))) {
+        edit = None;
+    }
+    (edit, hit)
+}
+
+/// The list the language chip opens: a filter box, the languages, and switches for line numbers
+/// and wrapping. Closes on a choice, on Escape, or on a click outside it.
+#[allow(clippy::too_many_arguments)]
+fn language_picker(
+    ui: &mut Ui,
+    id: egui::Id,
+    chip: &egui::Response,
+    language: &str,
+    numbered: bool,
+    t: &Tokens,
+    rtl: bool,
+    just_toggled: bool,
+    editable: bool,
+) -> Option<CodeEdit> {
+    let mut edit = None;
+    let mut close = false;
+    let width = 240.0;
+    let at = if rtl { chip.rect.right_bottom() - egui::vec2(width, -4.0) } else { chip.rect.left_bottom() + egui::vec2(0.0, 4.0) };
+    let mut filter = ui.data(|d| d.get_temp::<String>(id.with("filter"))).unwrap_or_default();
+    let fresh = ui.data(|d| d.get_temp::<bool>(id.with("fresh"))).unwrap_or(false);
+    let plain_text = crate::tl_id!("ui.plain_text");
+    let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(width);
+            // Under its rows, so a press on a greyed-out one stops here and does not fall through
+            // to the page beneath.
+            let _ = ui.interact(ui.max_rect().expand(8.0), id.with("under"), egui::Sense::click());
+            ui.add_enabled_ui(editable, |ui| {
+                let find = crate::tl_id!("ui.find_a_language");
+                let box_resp = ui.add(egui::TextEdit::singleline(&mut filter).hint_text(find).desired_width(width));
+                box_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextInput, editable, find));
+                if fresh && editable {
+                    box_resp.request_focus();
+                    ui.data_mut(|d| d.insert_temp(id.with("fresh"), false));
+                }
+                let choices = code_language_choices(&filter, plain_text);
+                let entered = box_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if entered && let Some((first, _)) = choices.first() {
+                    edit = Some(CodeEdit::Language(first.clone()));
+                }
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt(id.with("list")).max_height(220.0).show(ui, |ui| {
+                    ui.set_width(width);
+                    for (choice, typed) in &choices {
+                        let shown = if choice.is_empty() {
+                            plain_text.to_string()
+                        } else if *typed {
+                            crate::i18n::format_message_id("ui.other_language", &[("name", choice)])
+                        } else {
+                            code_language_name(choice).map_or_else(|| choice.clone(), str::to_string)
+                        };
+                        let current = choice.eq_ignore_ascii_case(language);
+                        let resp = ui.selectable_label(current, &shown);
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::ListBoxOption, editable, current, &shown));
+                        if current && fresh {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if resp.clicked() {
+                            edit = Some(CodeEdit::Language(choice.clone()));
+                        }
+                    }
+                });
+                ui.separator();
+                if code_switch(ui, numbered, crate::tl_id!("ui.line_numbers"), t) {
+                    edit = Some(CodeEdit::Numbered(!numbered));
+                }
+            });
+            let wrap = code_wrap(ui.ctx());
+            if code_switch(ui, wrap, crate::tl_id!("ui.wrap_long_lines"), t) {
+                edit = Some(CodeEdit::Wrap(!wrap));
+            }
+        });
+    });
+    if matches!(edit, Some(CodeEdit::Language(_))) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    let outside =
+        ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !chip.rect.contains(p)));
+    if outside && !just_toggled {
+        close = true;
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(id.with("filter"), filter);
+        if close {
+            d.insert_temp(id, false);
+        }
+    });
+    edit
+}
+
+/// The shared typography of a finished or active code block.
+pub(crate) struct CodeStyle {
+    pub font: FontId,
+    italics: bool,
+    base_colour: egui::Color32,
+}
+
+impl CodeStyle {
+    pub(crate) fn new(ui: &Ui, t: &Tokens, size: f32, def: &notecraft_model::StyleDef) -> Self {
+        let mut font = FontId::monospace(size);
+        if let Some(name) = def.font_family.as_deref() {
+            let family = crate::fonts::named_family(name);
+            if ui.ctx().fonts(|f| f.definitions().families.contains_key(&family)) {
+                font.family = family;
+            }
+        }
+        // Match the page's stronger-foreground treatment of bold. A user colour
+        // replaces plain code text, not the language's syntax colours.
+        let base_colour = def
+            .color
+            .as_deref()
+            .and_then(crate::textcolour::parse)
+            .map(|colour| crate::codeview::readable_on(colour, t.code_bg))
+            .unwrap_or_else(|| if def.bold { crate::codeview::readable_on(t.strong, t.code_bg) } else { crate::codeview::code_text(t) });
+        Self { font, italics: def.italic, base_colour }
+    }
+
+    fn line_height(&self, ui: &Ui) -> f32 {
+        ui.fonts_mut(|f| f.row_height(&self.font)) + ui.spacing().extra_text_line_spacing
+    }
+}
+
+/// A code block's code with the colours of its language (issue #898), in the page's monospace.
+///
+/// Its colours meet WCAG AA on the code background (`codeview::code_colour`), each line is as
+/// tall as a text field makes it, and it reads left to right on any page, so the finished block
+/// and the block being written in (pageedit.rs) are laid out the same.
+pub(crate) fn code_job(ui: &Ui, language: &str, text: &str, t: &Tokens, style: &CodeStyle, wrap: f32) -> LayoutJob {
+    let line_height = style.line_height(ui);
+    let mut job = crate::codeview::code_block_job(text, language, t, style.font.clone(), wrap, style.base_colour);
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_height);
+        section.format.italics = style.italics;
+    }
+    job.halign = egui::Align::LEFT;
+    job
 }
 
 /// A page's picture, as far as the window has it.
@@ -613,25 +1110,36 @@ pub(crate) const FOUND_CURRENT: egui::Color32 = egui::Color32::from_rgba_premult
 pub(crate) struct DrawnWords {
     pub(crate) bounds: egui::Rect,
     pub(crate) character: Option<usize>,
+    pub(crate) anchor: Option<usize>,
 }
 
 impl DrawnWords {
     fn from_bounds(bounds: egui::Rect) -> Self {
-        Self { bounds, character: None }
+        Self { bounds, character: None, anchor: None }
     }
 }
 
-/// The ink view owns pointer input. On the frame it resolves a text tap, retain the exact
-/// galley the label lays out while still painting the same label and accessibility information.
-fn draw_words_label(ui: &mut Ui, label: egui::Label, hit: Option<egui::Pos2>) -> DrawnWords {
-    let Some(hit) = hit else { return DrawnWords::from_bounds(ui.add(label).rect) };
+// The live pointer and press origin, resolved against the same drawing. Ink
+// taps ask only for the first point.
+type WordPoints = [Option<egui::Pos2>; 2];
+
+fn words_on_galley(bounds: egui::Rect, origin: egui::Pos2, galley: &egui::Galley, points: WordPoints) -> DrawnWords {
+    let [character, anchor] = points.map(|p| p.filter(|&p| bounds.contains(p)).map(|p| galley.cursor_from_pos(p - origin).index.0));
+    DrawnWords { bounds, character, anchor }
+}
+
+/// Retain the label's exact layout for pointer hits, without changing how it is drawn.
+fn draw_words_label(ui: &mut Ui, label: egui::Label, points: WordPoints) -> DrawnWords {
+    if points == [None, None] {
+        return DrawnWords::from_bounds(ui.add(label).rect);
+    }
     let (origin, galley, response) = label.layout_in_ui(ui);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text()));
-    let character = response.rect.contains(hit).then(|| galley.cursor_from_pos(hit - origin).index.0);
+    let words = words_on_galley(response.rect, origin, &galley, points);
     if ui.is_rect_visible(response.rect) {
         ui.painter().galley(origin, galley, ui.visuals().text_color());
     }
-    DrawnWords { bounds: response.rect, character }
+    words
 }
 
 /// Draws spans as wrapped text. A paragraph with inline math flows text and formulas
@@ -658,7 +1166,7 @@ fn draw_spans(
     selected: Option<(usize, usize)>,
     // The least height of a line (issue #275), already scaled to the zoom; 0 asks for nothing.
     floor: f32,
-    hit: Option<egui::Pos2>,
+    hit: WordPoints,
 ) -> DrawnWords {
     let justify = mark.and_then(Mark::strength);
     let align = mark.and_then(Mark::align);
@@ -678,8 +1186,8 @@ fn draw_spans(
             let stretch = justify.filter(|_| dir_of(spans, page).is_rtl());
             let sel = selected.map(|range| crate::bidi::Selected { range, color: tokens.selection });
             let _floor = crate::bidi::floor(floor);
-            let (bounds, character) = crate::bidi::show_with_hit(ui, &text, &pieces, size, width, page, stretch, align, sel, hit);
-            return DrawnWords { bounds, character };
+            let (bounds, [character, anchor]) = crate::bidi::show_with_hit(ui, &text, &pieces, size, width, page, stretch, align, sel, hit);
+            return DrawnWords { bounds, character, anchor };
         }
         let mut job = job(ui, spans, size, color, tokens, page);
         crate::pagetext::floor_lines(ui.ctx(), &mut job, floor);
@@ -711,8 +1219,9 @@ fn draw_spans(
             for band in selection_bands(&galley, a, b) {
                 ui.painter().rect_filled(band.translate(at.to_vec2()), 1.0, tokens.selection);
             }
+            let words = words_on_galley(resp.rect, at, &galley, hit);
             ui.painter().galley(at, galley, color);
-            return DrawnWords::from_bounds(resp.rect);
+            return words;
         }
         return match selected {
             // Nothing selected here: egui's own label, which is what this has always been.
@@ -728,8 +1237,9 @@ fn draw_spans(
                 for band in selection_bands(&galley, a, b) {
                     ui.painter().rect_filled(band.translate(rect.min.to_vec2()), 1.0, tokens.selection);
                 }
+                let words = words_on_galley(rect, rect.min, &galley, hit);
                 ui.painter().galley(rect.min, galley, color);
-                DrawnWords::from_bounds(rect)
+                words
             }
         };
     }
@@ -787,6 +1297,69 @@ fn text_of(spans: &[Span]) -> String {
 
 /// The size of the ordinary words of a page, at 100%.
 pub const BODY_SIZE: f32 = 14.5;
+
+fn active_styles_id() -> egui::Id {
+    egui::Id::new("notecraft-active-styles")
+}
+
+/// Stores the active [`notecraft_model::StyleSet`] for the current frame on `ctx` (issue #1027).
+pub fn set_active_styles(ctx: &egui::Context, styles: &notecraft_model::StyleSet) {
+    let families = notecraft_model::StyleKind::ALL.iter().filter_map(|&kind| styles.get(kind).font_family.clone()).collect();
+    let _ = crate::fonts::ensure_page_fonts(ctx, &families);
+    ctx.data_mut(|d| d.insert_temp(active_styles_id(), styles.clone()));
+}
+
+/// Returns the active [`notecraft_model::StyleSet`] on `ctx`, falling back to `StyleSet::default()`.
+pub fn active_styles(ctx: &egui::Context) -> notecraft_model::StyleSet {
+    ctx.data(|d| d.get_temp::<notecraft_model::StyleSet>(active_styles_id())).unwrap_or_default()
+}
+
+/// Resolves `(size, color, def)` for a block's [`notecraft_model::StyleKind`].
+pub fn block_style(
+    kind: notecraft_model::StyleKind,
+    styles: &notecraft_model::StyleSet,
+    tokens: &Tokens,
+    body_color: egui::Color32,
+) -> (f32, egui::Color32, notecraft_model::StyleDef) {
+    let def = styles.get(kind).clone();
+    let default_color = if def.bold {
+        tokens.strong
+    } else {
+        match kind {
+            notecraft_model::StyleKind::Heading1
+            | notecraft_model::StyleKind::Heading2
+            | notecraft_model::StyleKind::Heading3
+            | notecraft_model::StyleKind::Heading4
+            | notecraft_model::StyleKind::Heading5
+            | notecraft_model::StyleKind::Heading6 => tokens.strong,
+            notecraft_model::StyleKind::Citation | notecraft_model::StyleKind::Quote => tokens.muted,
+            _ => body_color,
+        }
+    };
+    let color = def.color.as_deref().and_then(|hex| crate::textcolour::shown_text(hex, tokens.editor, tokens.text)).unwrap_or(default_color);
+    (def.size, color, def)
+}
+
+/// Applies block-level style defaults (`italic`, `font_family`) to spans that don't override them.
+pub fn apply_style_defaults<'a>(spans: &'a [Span], def: &notecraft_model::StyleDef) -> Cow<'a, [Span]> {
+    if !def.italic && def.font_family.is_none() {
+        return Cow::Borrowed(spans);
+    }
+    let out: Vec<Span> = spans
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            if def.italic {
+                s.italic = true;
+            }
+            if s.font_family.is_none() {
+                s.font_family = def.font_family.clone();
+            }
+            s
+        })
+        .collect();
+    Cow::Owned(out)
+}
 
 /// The size a heading of `level` is drawn at on the page, at 100%. The Styles gallery draws its
 /// rows to the same scale (issue #373), so the list shows the levels as the page will.
@@ -963,6 +1536,10 @@ pub struct BlockResponse {
     pub(crate) words: Option<DrawnWords>,
     /// A to-do box the user ticked or cleared, and its new state.
     pub task_set: Option<bool>,
+    /// What a code block's header row changed (#898).
+    pub code_edit: Option<CodeEdit>,
+    /// The press was on a code block's header row (its chip or Copy), not on the code.
+    pub header_hit: bool,
 }
 
 /// Draws blocks into `ui`. `page_dir` is the page's folder, used to find attachments.
@@ -1028,6 +1605,11 @@ pub fn show_zoomed(
         let display_stamp = crate::pageedit::is_page_stamp(blocks, i).then(|| crate::date_formats::display_block(ui.ctx(), block)).flatten();
         let shown = display_stamp.as_ref().unwrap_or(block);
         let out = show_block_zoomed(ui, shown, i, page_dir, tokens, false, page, justified.mark_of(i), None, ui.id().with(("block", i)), zoom);
+        // Wrap long lines is the device's, so it is kept even where the page is only read.
+        if let Some(CodeEdit::Wrap(on)) = out.code_edit {
+            ui.data_mut(|d| d.insert_temp(code_wrap_id(), on));
+            ui.ctx().request_repaint();
+        }
         let resp = out.response;
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
@@ -1082,7 +1664,12 @@ pub(crate) fn show_block_zoomed(
     id: egui::Id,
     zoom: f32,
 ) -> BlockResponse {
-    draw_block(ui, block, i, page_dir, tokens, live, page, justified, selected, id, zoom, true, None)
+    let points = if live {
+        ui.input(|i| [i.pointer.interact_pos(), i.pointer.press_origin().filter(|_| i.pointer.is_decidedly_dragging())])
+    } else {
+        [None, None]
+    };
+    draw_block(ui, block, i, page_dir, tokens, live, page, justified, selected, id, zoom, true, points)
 }
 
 /// The ink view can ask where a finger tap fell in the rendered words without changing
@@ -1100,13 +1687,13 @@ pub(crate) fn show_ink_block(
     zoom: f32,
     word_hit: Option<egui::Pos2>,
 ) -> BlockResponse {
-    draw_block(ui, block, i, page_dir, tokens, false, page, justified, None, id, zoom, true, word_hit)
+    draw_block(ui, block, i, page_dir, tokens, false, page, justified, None, id, zoom, true, [word_hit, None])
 }
 
 /// A background uses the same layout and image cache as a normal block. Its pictures are
 /// still recorded for the secondary-click menu, while primary input goes to the foreground.
 pub(crate) fn paint_background_block(ui: &mut Ui, block: &Block, i: usize, page_dir: &Path, tokens: &Tokens, page: Option<Dir>, zoom: f32) {
-    let _ = draw_block(ui, block, i, page_dir, tokens, false, page, None, None, ui.id().with(i), zoom, false, None);
+    let _ = draw_block(ui, block, i, page_dir, tokens, false, page, None, None, ui.id().with(i), zoom, false, [None, None]);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1123,7 +1710,7 @@ fn draw_block(
     id: egui::Id,
     zoom: f32,
     interactive: bool,
-    word_hit: Option<egui::Pos2>,
+    word_hit: WordPoints,
 ) -> BlockResponse {
     // A drawing is shown as its picture until it has an editor of its own (RFC 0003, stage 1).
     if let Block::Drawing { alt, svg, emoji, .. } = block {
@@ -1135,46 +1722,58 @@ fn draw_block(
     let floor = take_line_floor(ui.ctx());
     let body = ui.style().visuals.text_color();
     let mut task_set = None;
+    let mut code_edit = None;
+    let mut header_hit = false;
     let mut words = None;
     // Keep the actual painted bounds for rich-object hit testing.  The block's
     // layout row may be as wide as the page even when an image is narrower.
     let mut rendered_object_rect = None;
+    let styles = active_styles(ui.ctx());
     {
         match block {
             Block::Heading { level, spans, .. } => {
-                let size = heading_size(*level) * zoom;
+                let (base_size, color, def) = block_style(notecraft_model::StyleKind::heading(*level), &styles, tokens, body);
+                let size = base_size * zoom;
                 ui.add_space(6.0 * zoom);
                 match tagged(spans) {
                     // A heading is aligned as a paragraph is, but never justified.
                     Some((tag, spans)) => with_tag(ui, tag, tokens, |ui| {
-                        words = Some(draw_spans(ui, &spans, size, tokens.strong, tokens, page, aligned_only(justified), selected, floor, word_hit));
+                        let styled = apply_style_defaults(&spans, &def);
+                        words = Some(draw_spans(ui, &styled, size, color, tokens, page, aligned_only(justified), selected, floor, word_hit));
                     }),
                     None => {
-                        words = Some(draw_spans(ui, spans, size, tokens.strong, tokens, page, aligned_only(justified), selected, floor, word_hit))
+                        let styled = apply_style_defaults(spans, &def);
+                        words = Some(draw_spans(ui, &styled, size, color, tokens, page, aligned_only(justified), selected, floor, word_hit))
                     }
                 }
                 ui.add_space(2.0 * zoom);
             }
             Block::Paragraph(spans, _) => {
+                let (base_size, color, def) = block_style(notecraft_model::StyleKind::Normal, &styles, tokens, body);
+                let size = base_size * zoom;
                 // A line that starts with a tag marker shows the tag's mark, not the word.
                 match tagged(spans) {
                     Some((tag, spans)) => {
                         with_tag(ui, tag, tokens, |ui| {
                             draw_inline_images(ui, &spans, page_dir, zoom, i, &mut rendered_object_rect);
-                            words = Some(draw_spans(ui, &spans, 14.5 * zoom, body, tokens, page, justified, selected, floor, word_hit));
+                            let styled = apply_style_defaults(&spans, &def);
+                            words = Some(draw_spans(ui, &styled, size, color, tokens, page, justified, selected, floor, word_hit));
                         });
                         ui.add_space(4.0 * zoom);
                     }
                     None => {
                         draw_inline_images(ui, spans, page_dir, zoom, i, &mut rendered_object_rect);
                         if !text_of(spans).is_empty() || spans.iter().any(|s| s.math) {
-                            words = Some(draw_spans(ui, spans, 14.5 * zoom, body, tokens, page, justified, selected, floor, word_hit));
+                            let styled = apply_style_defaults(spans, &def);
+                            words = Some(draw_spans(ui, &styled, size, color, tokens, page, justified, selected, floor, word_hit));
                         }
                         ui.add_space(4.0 * zoom);
                     }
                 }
             }
             Block::Item { ordered, number, task, depth, spans, style, .. } => {
+                let (base_size, color, def) = block_style(notecraft_model::StyleKind::Normal, &styles, tokens, body);
+                let size = base_size * zoom;
                 // A right-to-left item starts at the right: its bullet or box goes there,
                 // and the indent of a nested item comes off the right edge too.
                 let row = if dir_of(spans, page).is_rtl() {
@@ -1186,44 +1785,48 @@ fn draw_block(
                     ui.add_space((8.0 + *depth as f32 * 18.0) * zoom);
                     match task {
                         Some(done) => {
-                            let mut v = *done;
-                            // On a page the user is writing, the box is theirs to tick.
-                            if ui.add_enabled(live, egui::Checkbox::without_text(&mut v)).changed() {
-                                task_set = Some(v);
-                            }
+                            task_set = task_box(ui, block, *done, live, tokens);
                         }
                         None => {
                             let marker_size = item_marker_size(spans, zoom);
-                            let mark = notecraft_formats::list_style::marker(*ordered, *number, style.as_deref());
+                            let mark = notecraft_formats::list_style::marker_at_depth(*ordered, *number, style.as_deref(), *depth);
                             ui.label(RichText::new(mark).size(marker_size).color(tokens.muted));
                         }
                     }
                     ui.vertical(|ui| match tagged(spans) {
                         Some((tag, spans)) => with_tag(ui, tag, tokens, |ui| {
-                            words = Some(draw_spans(ui, &spans, 14.5 * zoom, body, tokens, page, None, selected, floor, word_hit));
+                            let styled = apply_style_defaults(&spans, &def);
+                            words = Some(draw_spans(ui, &styled, size, color, tokens, page, None, selected, floor, word_hit));
                             draw_inline_images(ui, &spans, page_dir, zoom, i, &mut rendered_object_rect);
                         }),
                         None => {
-                            words = Some(draw_spans(ui, spans, 14.5 * zoom, body, tokens, page, None, selected, floor, word_hit));
+                            let styled = apply_style_defaults(spans, &def);
+                            words = Some(draw_spans(ui, &styled, size, color, tokens, page, None, selected, floor, word_hit));
                             draw_inline_images(ui, spans, page_dir, zoom, i, &mut rendered_object_rect);
                         }
                     });
                 });
             }
             Block::Quote(spans, _) => {
+                let (base_size, color, def) = block_style(notecraft_model::StyleKind::Quote, &styles, tokens, body);
+                let size = base_size * zoom;
                 egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
                     ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(3.0, 18.0)), 1.0, tokens.quote_bar);
-                    words = Some(draw_spans(ui, spans, 14.5 * zoom, tokens.muted, tokens, page, None, selected, floor, word_hit));
+                    let styled = apply_style_defaults(spans, &def);
+                    words = Some(draw_spans(ui, &styled, size, color, tokens, page, None, selected, floor, word_hit));
                 });
                 ui.add_space(4.0 * zoom);
             }
             // A Mermaid diagram is shown as the drawing, in the page, and a click puts the caret in
             // it, which shows its source to edit. One that cannot be drawn says why and shows its
             // source instead, so nothing the page holds is ever hidden.
-            Block::Code { lang, text, .. } if lang == "mermaid" => {
+            Block::Code { lang, text, .. } if is_diagram(lang) => {
                 egui::Frame::new().fill(tokens.editor).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // The code block's header row, above the diagram: Copy gives its source (#898).
+                    let numbered = notecraft_formats::markdown::code_lang(lang).0;
+                    (code_edit, header_hit) = code_header(ui, i, "mermaid", numbered, text, tokens, zoom, page.is_some_and(Dir::is_rtl), live);
                     if let crate::diagramview::Shown::Failed(_) = crate::diagramview::show_zoomed(ui, text, tokens, zoom) {
                         ui.label(RichText::new(text).monospace().size(14.5 * zoom));
                     }
@@ -1232,22 +1835,32 @@ fn draw_block(
             }
             Block::Code { lang, text, .. } => {
                 let (numbered, language) = notecraft_formats::markdown::code_lang(lang);
-                egui::Frame::new().fill(tokens.code_bg).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if !language.is_empty() {
-                        ui.label(RichText::new(language).size(12.0 * zoom).color(tokens.muted));
-                    }
-                    if numbered {
-                        // Numbers are for reading: the block being written in shows none (pageedit.rs).
-                        let lines = text.trim_end_matches('\n').split('\n').count();
-                        let numbers = line_numbers(lines);
+                // The same card, header and colours as the block being written in (pageedit.rs),
+                // so the block does not change its look when the caret arrives in it (#846, #898).
+                // Code reads left to right on any page, so the card is laid out from its left.
+                crate::codeview::code_card(tokens).show(ui, |ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(ui.available_width());
+                        (code_edit, header_hit) = code_header(ui, i, language, numbered, text, tokens, zoom, page.is_some_and(Dir::is_rtl), live);
+                        let size = styles.code.size * zoom;
+                        let wrap = code_wrap(ui.ctx());
+                        // All of it, a blank last line too: the block being written in lays out the
+                        // same rows, so it keeps its height when the caret comes or goes (#926).
+                        let shown = text.as_str();
+                        let wrap_width = code_wrap_width(ui, shown, numbered, wrap, size, ui.available_width());
+                        let style = CodeStyle::new(ui, tokens, size, &styles.code);
+                        let job = code_job(ui, language, shown, tokens, &style, wrap_width);
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
                         ui.horizontal_top(|ui| {
-                            ui.label(RichText::new(numbers).monospace().size(14.5 * zoom).color(tokens.muted));
-                            ui.label(RichText::new(text.trim_end_matches('\n')).monospace().size(14.5 * zoom));
+                            if numbered {
+                                code_numbers(ui, &galley, tokens, &style);
+                            }
+                            code_body(ui, i, wrap, tokens, |ui| {
+                                let shown = ui.label(galley.clone());
+                                note_drawn_code(ui, id, shown.rect, galley.clone());
+                            });
                         });
-                    } else {
-                        ui.label(RichText::new(text).monospace().size(14.5 * zoom));
-                    }
+                    })
                 });
                 ui.add_space(4.0 * zoom);
             }
@@ -1350,7 +1963,7 @@ fn draw_block(
     // this response preserves double-clicks on the attachment itself.
     if interactive && let Some(object_rect) = rendered_object_rect {
         let object_response = ui.interact(object_rect, id.with("object-hit"), egui::Sense::click());
-        if object_response.double_clicked() {
+        if object_response.double_clicked() && !header_hit {
             ui.data_mut(|data| data.insert_temp(object_double_clicked_id(), (i, object_kind(block).unwrap_or("image").to_string())));
         }
     }
@@ -1383,10 +1996,12 @@ fn draw_block(
                 rendered_object_rect.unwrap_or(response.rect),
                 kind.to_string(),
             ));
-            if clicked {
+            // A press on a code block's header row (a diagram's Copy, say) is the header's, not a
+            // pick of the diagram (CodeRabbit on #926).
+            if clicked && !header_hit {
                 data.insert_temp(object_clicked_id(), (i, kind.to_string()));
             }
-            if double_clicked {
+            if double_clicked && !header_hit {
                 data.insert_temp(object_double_clicked_id(), (i, kind.to_string()));
             }
         });
@@ -1394,14 +2009,14 @@ fn draw_block(
             log::debug!("embedded object click: block={i} kind={kind} rect={:?} pointer={pointer:?}", response.rect);
         }
     }
-    BlockResponse { response, words, task_set }
+    BlockResponse { response, words, task_set, code_edit, header_hit }
 }
 
 pub(crate) fn object_kind(block: &Block) -> Option<&'static str> {
     match block {
         Block::Image { .. } => Some("image"),
         Block::Drawing { .. } => Some("drawing"),
-        Block::Code { lang, .. } if lang == "mermaid" => Some("diagram"),
+        Block::Code { lang, .. } if is_diagram(lang) => Some("diagram"),
         // Code is page text like a paragraph: a click places the caret in it (owner, 2026-11-11).
         Block::Code { .. } => None,
         Block::MathBlock(_, _) => Some("math"),
@@ -1561,6 +2176,23 @@ fn with_tag(ui: &mut Ui, tag: notecraft_model::Tag, tokens: &Tokens, body: impl 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn code_style_sets_plain_text_and_typography_without_erasing_syntax_colours() {
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let tokens = crate::theme::Theme::all()[0].tokens();
+            let def = notecraft_model::StyleDef::new(19.0).with_color("#ffaaff").with_italic(true);
+            let style = super::CodeStyle::new(ui, &tokens, def.size, &def);
+            let plain = super::code_job(ui, "", "fn main() {}", &tokens, &style, 120.0);
+            let rust = super::code_job(ui, "rust", "fn main() {}", &tokens, &style, 120.0);
+            assert!(plain.sections.iter().all(|s| s.format.color == style.base_colour));
+            assert!(rust.sections.iter().any(|s| s.format.color != style.base_colour));
+            assert!(rust.sections.iter().all(|s| s.format.italics && s.format.font_id == style.font));
+            assert!(crate::theme::contrast(style.base_colour, tokens.code_bg) >= 4.5);
+        });
+        frame.textures_delta.clear();
+    }
+
+    #[test]
     fn taps_use_the_wrapped_labels_rendered_character_positions() {
         use egui::{Align, Label, Layout, RawInput, Rect, pos2, text::CCursor, vec2};
         let text = "one two three four five six seven eight nine ten eleven twelve";
@@ -1568,9 +2200,9 @@ mod tests {
         for align in [Align::Min, Align::Center, Align::Max] {
             let ctx = egui::Context::default();
             let input = || RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 260.0))), ..RawInput::default() };
-            let label = || Label::new(text).halign(align).wrap();
-            let mut point = None;
-            let mut expected = 0;
+            let label = || Label::new(egui::RichText::new(text).size(28.0).italics()).halign(align).wrap();
+            let mut points = [None, None];
+            let mut expected = [0, 0];
             let mut first = ctx.run_ui(input(), |ui| {
                 ui.with_layout(Layout::top_down(align).with_cross_justify(align == Align::Min), |ui| {
                     let (origin, galley, _) = label().layout_in_ui(ui);
@@ -1578,15 +2210,16 @@ mod tests {
                     let cursor = CCursor::new(34_usize);
                     let tap = galley.pos_from_cursor(cursor).center();
                     assert!(tap.y > galley.rows[0].rect().bottom());
-                    expected = galley.cursor_from_pos(tap.to_vec2()).index.0;
-                    point = Some(origin + tap.to_vec2());
+                    let start = galley.pos_from_cursor(CCursor::new(2)).center();
+                    expected = [tap, start].map(|p| galley.cursor_from_pos(p.to_vec2()).index.0);
+                    points = [tap, start].map(|p| Some(origin + p.to_vec2()));
                 });
             });
             first.textures_delta.clear();
             let mut second = ctx.run_ui(input(), |ui| {
                 ui.with_layout(Layout::top_down(align).with_cross_justify(align == Align::Min), |ui| {
-                    let hit = super::draw_words_label(ui, label(), point);
-                    assert_eq!(hit.character, Some(expected), "{align:?}");
+                    let hit = super::draw_words_label(ui, label(), points);
+                    assert_eq!([hit.character, hit.anchor], expected.map(Some), "{align:?}");
                 });
             });
             second.textures_delta.clear();
@@ -1640,12 +2273,13 @@ mod tests {
 
     #[test]
     fn numbered_lines_have_a_bar_after_each_number() {
-        assert_eq!(super::line_numbers(3), "1 |\n2 |\n3 |");
+        let column: Vec<String> = (1..=3).map(super::line_number).collect();
+        assert_eq!(column.join("\n"), "1 |\n2 |\n3 |");
     }
 
     #[test]
     fn the_bar_follows_every_number_including_two_digit_ones() {
-        let column = super::line_numbers(12);
+        let column = (1..=12).map(super::line_number).collect::<Vec<_>>().join("\n");
         let lines: Vec<&str> = column.split('\n').collect();
         assert_eq!(lines.len(), 12);
         assert!(lines.iter().all(|l| l.ends_with(" |")), "{column}");
@@ -2242,5 +2876,91 @@ mod tests {
         let quad = [[0.0, 0.0], [50.0, 0.0], [50.0, 25.0], [0.0, 25.0]];
         let corners = box_on_screen(quad, drawn, (100, 50));
         assert_eq!(corners, [egui::pos2(10.0, 10.0), egui::pos2(110.0, 10.0), egui::pos2(110.0, 60.0), egui::pos2(10.0, 60.0)]);
+    }
+}
+
+#[cfg(test)]
+mod code_picker_tests {
+    use super::code_language_choices;
+
+    /// Issue #898: the picker's filter keeps Plain text and the listed languages that contain
+    /// what is typed, and offers the typed name itself when no listed language is it.
+    #[test]
+    fn the_language_filter_keeps_matches_and_offers_any_name() {
+        let all = code_language_choices("", "Plain text");
+        assert_eq!(all.first(), Some(&(String::new(), false)), "Plain text comes first");
+        assert!(all.iter().all(|(_, typed)| !typed), "nothing typed, nothing offered");
+        let ya: Vec<_> = code_language_choices("YA", "Plain text").into_iter().map(|(l, _)| l).collect();
+        assert_eq!(ya, ["yaml", "ya"], "matches ignore case; the typed name comes last");
+        assert_eq!(code_language_choices("json", "Plain text"), [("json".to_string(), false)], "an exact name is not offered twice");
+        assert_eq!(code_language_choices("pla", "Plain text"), [(String::new(), false), ("pla".to_string(), true)]);
+        assert!(code_language_choices("two words", "Plain text").is_empty(), "a fence name has no spaces");
+        // The names shown match too, and pick the fence's name.
+        assert_eq!(code_language_choices("c++", "Plain text"), [("cpp".to_string(), false)]);
+        assert_eq!(code_language_choices("shell", "Plain text"), [("bash".to_string(), false)]);
+        // A name the fence cannot hold is not offered (CodeRabbit on #926).
+        assert!(code_language_choices("`x", "Plain text").is_empty());
+        assert!(code_language_choices("x`", "Plain text").is_empty());
+        assert!(super::fence_language_ok("c++") && super::fence_language_ok("objective-c"));
+        assert!(!super::fence_language_ok("a`b") && !super::fence_language_ok("a b"));
+        // Nor one that starts with the mark for numbered lines, which would number the block.
+        assert!(!super::fence_language_ok("123|rust") && super::fence_language_ok("a|b"));
+        assert!(code_language_choices("123|rust", "Plain text").is_empty());
+        // Nor `diagram`, which an HTML page reads back as a Mermaid diagram.
+        assert!(!super::fence_language_ok("diagram") && !super::fence_language_ok("Diagram"));
+        assert!(code_language_choices("diagram", "Plain text").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod drawn_code_tests {
+    /// CodeRabbit on #926: boxes on a page can overlap, so a click is matched to the code block
+    /// it was on by that block's own id, not by whose rectangle it falls in first.
+    #[test]
+    fn a_click_finds_the_character_in_its_own_block_where_two_overlap() {
+        let ctx = egui::Context::default();
+        let (first, second) = (egui::Id::new("first"), egui::Id::new("second"));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::FontId::monospace(14.0);
+            let galley = |text: &str| ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE));
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(300.0, 20.0));
+            super::note_drawn_code(ui, first, rect, galley("a"));
+            super::note_drawn_code(ui, second, rect, galley("bbbbbbbbbb"));
+        });
+        out.textures_delta.clear();
+        let block = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 40.0));
+        let far = egui::pos2(200.0, 15.0);
+        assert_eq!(super::drawn_code_char(&ctx, second, block, far), Some(10), "the second block's own text");
+        assert_eq!(super::drawn_code_char(&ctx, first, block, far), Some(1), "and the first's");
+    }
+}
+
+#[cfg(test)]
+mod code_glyph_tests {
+    /// Issue #898: every mark the code block's header and number column draw is in the app's own
+    /// fonts. A missing one is a panic in the headless test runs on Linux and macOS, and a box on
+    /// a machine without a system font that has it.
+    #[test]
+    fn the_code_block_marks_are_in_the_bundled_fonts() {
+        // The app's fonts without the operating system's emoji face, which CI's Linux and macOS
+        // runners don't have and which Windows has.
+        let mut fonts = crate::fonts::definitions();
+        for family in fonts.families.values_mut() {
+            family.retain(|name| name != "system-emoji");
+        }
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        let mut missing = Vec::new();
+        for (font, marks) in [(egui::FontId::proportional(12.0), super::CODE_HEADER_MARKS), (egui::FontId::monospace(14.5), super::CODE_NUMBER_MARKS)]
+        {
+            for mark in marks {
+                if !ctx.fonts_mut(|f| f.has_glyphs(&font, mark)) {
+                    missing.push(format!("{mark:?} in {:?}", font.family));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "these would not draw: {missing:?}");
     }
 }

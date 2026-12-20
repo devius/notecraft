@@ -187,11 +187,12 @@ Parameters:
 
 ## `node.delete`
 
-Move a page, section or group into its notebook's recycle bin (changes the tree).
+Recycle a page, section or group, or permanently delete inside a protected section (changes the tree).
 
 Parameters:
 
-- path (required): the page, section or group to recycle
+- path (required): the page, section or group to delete
+- disposition (optional): require recycle or permanent, refusing a different outcome
 
 ## `recycle.list`
 
@@ -369,7 +370,7 @@ The paper a page is drawn on, the colour behind it and the colour of its lines.
 Parameters:
 
 - path (required): the page
-- paper (optional): none, narrow, college, standard, wide, grid-small, grid-medium, grid-large, grid-huge, craft-lines, craft-grid
+- paper (optional): none, narrow, college, standard, wide, grid-small, grid-medium, grid-large, grid-huge, dots-small, dots-medium, dots-large, dots-triangle, craft-lines, craft-grid
 - color (optional): purple, blue, teal, green, yellow, orange, red, magenta, gray, or none
 - rules (optional): the colour of the rule and grid lines, one of the same colours, or none for the theme's own grey. Without paper or color, the page's own are reported, followed by the lines' colour when it has one
 
@@ -458,7 +459,7 @@ Set how NoteCraft displays and inserts dates and times.
 
 Parameters:
 
-- date, time (both required): date codes %Y %y %m %d %e %A %a %B %b; time codes %H %I %M %p; %% for a percent sign. An empty string restores the default for that field
+- date, time (both required): date codes %Y %y %m %d %e %A %a %B %b; time codes %H %I %M %p; %- before a number's code (%-d, %-H) drops its leading zero; %% for a percent sign. An empty string restores the default for that field. between (optional): what goes between the date and the time, `, ` when empty
 
 ## `ribbon.layout`
 
@@ -476,6 +477,17 @@ Parameters:
 
 - on (required): true, a finger draws with the tool in hand; false, a finger moves the page and only a pen draws
 
+## `ink.pencil_case`
+
+Keep the pencil case: what is in it, whether it is out, where it stands.
+
+Parameters:
+
+- items (optional): the case's contents in order, at most 48, pen=<kind:#rrggbb:tenths[:dashed|dotted]>|shape=<id>|eraser=<id>|command=<id>; empty for none
+- shown (optional): true to put the case out, false to put it away
+- place (optional): x,y,vertical|horizontal,left|right|top|bottom|none,open|folded; empty to place it afresh
+- auto_fold (optional): true to fold the case after a tool is chosen in it
+
 ## `ocr.refresh`
 
 Read the text and boxes of the pictures and handwriting in a page.
@@ -483,7 +495,7 @@ Read the text and boxes of the pictures and handwriting in a page.
 Parameters:
 
 - path (required): the page, relative to the notebooks folder
-- Needs the setting ocr_models: a folder with text-detection.onnx and text-recognition.onnx. A picture is read again only when its bytes changed. The page's ink is read the same way, for search; what is read is kept in assets/<ink file>.ocr.json with its boxes in page points
+- Needs the setting ocr_models: a folder with text-detection.onnx and text-recognition.onnx. A picture is read again only when its bytes changed. The page's ink is read the same way, for search; what is read is kept in assets/<ink file>.ocr.json with its boxes in page points. A picture or drawing that cannot be read does not stop the others: the rest are read and kept, and the error names each one that failed
 
 ## `ocr.text`
 

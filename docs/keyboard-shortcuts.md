@@ -21,14 +21,18 @@ Page order is preserved when either action changes the hierarchy.
 
 ## Notebooks, sections and pages
 
+macOS reserves Command+Tab for switching applications. Move focus to the section list
+and choose the destination there. With a custom title bar, secondary-click the title
+area for window commands. Choose the system title bar for the full native window menu.
+
 These work from the page's words and title, and from the notebooks; another text box with the
 keyboard (the search box, a rename) and an open dialog keep the keys. Pages picked together are
 moved or copied together by Move or Copy, in their order; a plain click puts them down.
 
 | Action | Windows and Linux | macOS |
 |---|---|---|
-| Next section, round from the last | `Ctrl+Tab` | `Cmd+Tab` |
-| Previous section | `Ctrl+Shift+Tab` | `Cmd+Shift+Tab` |
+| Next section, round from the last | `Ctrl+Tab` | `Cmd+Shift+G`, then choose the section in the list |
+| Previous section | `Ctrl+Shift+Tab` | `Cmd+Shift+G`, then choose the section in the list |
 | First page in the section's list | `Alt+Home` | `Option+Home` |
 | Last page in the section's list | `Alt+End` | `Option+End` |
 | New section, where the open section is | `Ctrl+T` | `Cmd+T` |
@@ -46,12 +50,18 @@ the canvas, with a button for its first page. A new section starts with a page, 
 
 | Action | Windows and Linux | macOS |
 |---|---|---|
+| Insert or edit a link at the page caret. Escape cancels and returns to the text. | `Ctrl+K` | `Cmd+K` |
+| Paragraph direction, left to right | `Ctrl+Shift+L` | Home > Paragraph direction |
+| Paragraph direction, right to left | `Ctrl+Shift+R` | Home > Paragraph direction |
 | Insert the date | `Alt+Shift+D` | `Option+Shift+D` |
 | Insert the time | `Alt+Shift+T` | `Option+Shift+T` |
 | Insert the date and time | `Alt+Shift+F` | `Option+Shift+F` |
 | Heading 1 to Heading 6 | `Ctrl+Alt+1` to `Ctrl+Alt+6` | `Option+Cmd+1` to `Option+Cmd+6` |
 | Move the paragraph (or the paragraphs picked) up or down in its box | `Alt+Shift+Up` / `Alt+Shift+Down` | `Option+Shift+Up` / `Option+Shift+Down` |
 | Paste the text only, without its formatting | `Ctrl+Shift+V` | `Cmd+Shift+V` |
+| Superscript, on or off | `Ctrl+Shift+=` | `Cmd+Shift+=` |
+| Subscript, on or off | `Ctrl+=` | `Cmd+=` |
+| At the end of a text block, join the immediately following text block in this note container if eligible | `Delete` | `Fn+Delete` |
 | Select the paragraph; again, its note container; again, the whole page | `Ctrl+A` | `Cmd+A` |
 | The caret to the next or the previous note container | `Alt+Down` / `Alt+Up` | `Option+Down` / `Option+Up` |
 
@@ -59,6 +69,9 @@ Each of these that changes the page is one step for Undo. On a locked page they 
 the status line says the page is locked. Alt+Down and Alt+Up go through the note containers the way
 the page reads: from the top down, with containers whose tops are within a line of each other taken
 as one row, from the left, or from the right on a right-to-left page. Paste's options on the Home tab also offer **Keep text only**.
+`Ctrl+=` and `Ctrl+Shift+=` are the page's while words on it have the keyboard; elsewhere they still
+change the size of the whole window. Enter before a heading's first letter opens an empty line above
+the heading and leaves the heading as it was.
 
 ## Spelling and the thesaurus
 
@@ -102,7 +115,8 @@ These act on the open page from anywhere in the window, except while a dialog is
 | Full Page View on or off | `F11` | `F11` |
 
 `Ctrl` with plus, minus or 0, without `Alt`, still changes the size of the whole window (its
-interface scale), not the page's zoom.
+interface scale), not the page's zoom. When page text has focus, the script shortcuts above take
+precedence over the window's equals/plus zoom shortcuts.
 
 ## Menus
 

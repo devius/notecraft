@@ -82,8 +82,17 @@ fn unpack(archive: impl Read + Seek, into: &Path) -> io::Result<()> {
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).map_err(io::Error::other)?;
         let Some(relative) = entry.enclosed_name() else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsafe name in the Welcome notebook asset: {}", entry.name())));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe name in the Welcome notebook asset: {}", entry.name().unwrap_or_default()),
+            ));
         };
+        if entry.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("a symlink in the Welcome notebook asset is refused: {}", entry.name().unwrap_or_default()),
+            ));
+        }
         let target = into.join(relative);
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
@@ -107,6 +116,16 @@ mod tests {
     use notecraft_store::testing::TempDir;
     use std::io::{Cursor, Write};
 
+    /// The generated Welcome notebook, found from whichever crate compiles this file: the egui
+    /// shell (`android`) and the Kotlin app's bridge (`mobile-ui/kotlin-android/bridge`) both do.
+    fn demo_notebook() -> PathBuf {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        here.ancestors()
+            .map(|dir| dir.join("docs/demo/DemoNotebook"))
+            .find(|demo| demo.is_dir())
+            .unwrap_or_else(|| here.join("../docs/demo/DemoNotebook"))
+    }
+
     /// The real payload, packed the way `android/build.sh` packs it. Packed once per test run:
     /// both editions in every language take seconds to compress, and the tests only read it.
     fn demo_archive() -> &'static [u8] {
@@ -115,7 +134,7 @@ mod tests {
     }
 
     fn pack_demo_archive() -> Vec<u8> {
-        let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/demo/DemoNotebook");
+        let demo = demo_notebook();
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();
         let mut stack: Vec<PathBuf> = FORMATS.iter().map(|f| demo.join(f)).collect();
@@ -153,7 +172,7 @@ mod tests {
 
         assert!(refresh(Cursor::new(archive), &payload, "0.0.10").expect("unpack"));
         assert!(is_current(&payload, "0.0.10"));
-        let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/demo/DemoNotebook");
+        let demo = demo_notebook();
         for format in FORMATS {
             assert_eq!(files_under(&payload.join(format)), files_under(&demo.join(format)), "every {format} file is unpacked");
         }
@@ -218,6 +237,27 @@ mod tests {
         assert!(refresh(Cursor::new(bad), &payload, "1").is_err());
         assert!(!t.path().join("demo").join("escaped.txt").exists());
         assert!(!t.path().join("escaped.txt").exists());
+        assert!(!payload.exists());
+    }
+
+    #[test]
+    fn a_symlink_entry_is_refused_and_writes_nothing() {
+        let t = TempDir::new("android-welcome-symlink");
+        let payload = t.path().join("demo").join(NOTEBOOK_NAME);
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside folder");
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.add_symlink("html/link", outside.to_string_lossy(), zip::write::SimpleFileOptions::default()).expect("symlink");
+        zip.start_file("html/link/escaped.txt", zip::write::SimpleFileOptions::default()).expect("file");
+        zip.write_all(b"outside").expect("write");
+        let bad = zip.finish().expect("finish").into_inner();
+
+        let err = match refresh(Cursor::new(bad), &payload, "1") {
+            Ok(_) => panic!("a symlink entry must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("symlink"), "refused for the symlink, not by accident: {err}");
+        assert!(!outside.join("escaped.txt").exists());
         assert!(!payload.exists());
     }
 }

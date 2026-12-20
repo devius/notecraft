@@ -652,6 +652,7 @@ impl Lab {
             nib: self.pen.selected,
             space_tool: false,
             ruler: false,
+            pencil_case: false,
             auto_shapes: false,
             replaying: false,
             tabs_layout: false,
@@ -661,6 +662,7 @@ impl Lab {
             table_align: None,
             table_shade: None,
             gridcraft: false,
+            table_insertion_available: false,
             page_colour: None,
             rule_colour: None,
             paper_size: None,
@@ -688,6 +690,7 @@ impl Lab {
             hide_authors: false,
             painting: false,
             style: "",
+            styles: None,
             font_family: None,
             marks: pageedit::Marks::default(),
             font_size: None,
@@ -728,6 +731,11 @@ impl Lab {
                 ribbon::Act::InkSensitivity(value) => self.sensitivity = value,
                 ribbon::Act::Tab(name) => {
                     self.ribbon_tab = name;
+                    self.remember();
+                }
+                ribbon::Act::TabDoubleClicked(name) => {
+                    self.ribbon_tab = name;
+                    self.ribbon_folded = !self.ribbon_folded;
                     self.remember();
                 }
                 ribbon::Act::ToggleRibbon => {
@@ -2280,9 +2288,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
-    // P0 check, run only when asked: `cargo test -p notecraft-ocr-lab -- --ignored`.
     #[test]
-    #[ignore = "P0 check, run with: cargo test -p notecraft-ocr-lab -- --ignored"]
     fn p0_the_ribbon_sensitivity_reaches_the_lab() {
         let dir = std::env::temp_dir().join(format!("ocr-lab-p0-{}", crate::unique_suffix()));
         std::fs::create_dir_all(&dir).expect("dir");

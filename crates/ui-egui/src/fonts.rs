@@ -1,10 +1,12 @@
 //! The fonts the window draws with.
 //!
 //! egui bundles faces that cover Latin, Greek and Cyrillic and nothing else, so Arabic,
-//! Hebrew, Devanagari, Chinese, Japanese and Korean letters come out as empty boxes.
-//! NoteCraft adds four Noto faces (SIL Open Font License 1.1, texts in
-//! `assets/fonts/OFL-*.txt`) as fallbacks behind the bundled ones: Latin text is unchanged,
-//! and anything the first face has no glyph for falls through to the first of ours that has
+//! Hebrew, Devanagari, Georgian, Chinese, Japanese and Korean letters come out as empty boxes. Its
+//! proportional face is Ubuntu Light, which looks faint at interface sizes, so NoteCraft puts
+//! Ubuntu Regular, the same family one weight up, in front of it (issue #841).
+//! NoteCraft adds Noto faces (SIL Open Font License 1.1, texts in
+//! `assets/fonts/OFL-*.txt`) as fallbacks behind the bundled ones: Latin text keeps its
+//! family and line heights, and anything the first face has no glyph for falls through to the first of ours that has
 //! it. The CJK face is 16 MB, most of the app's size; the owner chose to bundle it so a
 //! notebook reads the same on every machine.
 //!
@@ -23,10 +25,78 @@ pub const ARABIC_NAME: &str = "noto-naskh-arabic";
 
 /// The faces NoteCraft bundles, in fallback order, with their bytes. The bytes live in the
 /// text crate so the window and the text layer share one copy.
-pub const BUNDLED: [(&str, &[u8]); 4] = notecraft_text::fonts::ALL;
+pub const BUNDLED: [(&str, &[u8]); notecraft_text::fonts::ALL.len()] = notecraft_text::fonts::ALL;
 
 pub fn named_family(name: &str) -> egui::FontFamily {
     egui::FontFamily::Name(format!("notecraft-system-font:{name}").into())
+}
+
+const WEIGHTED_TITLE_FAMILY: &str = "notecraft-weighted-title";
+
+/// The one format shared by the title editor and the visible right-to-left runs.
+/// Named static faces keep their family and use the existing contrast treatment;
+/// variable faces can also use their real bold weight.
+pub(crate) fn page_title_format(ui: &egui::Ui, size: f32, color: egui::Color32, style: &notecraft_model::StyleDef) -> egui::TextFormat {
+    let weighted = egui::FontFamily::Name(WEIGHTED_TITLE_FAMILY.into());
+    let family = ui.ctx().fonts(|fonts| {
+        let known = &fonts.definitions().families;
+        style
+            .font_family
+            .as_deref()
+            .map(named_family)
+            .filter(|name| known.contains_key(name))
+            .unwrap_or_else(|| if style.bold && known.contains_key(&weighted) { weighted } else { egui::FontFamily::Proportional })
+    });
+    let coords = if style.bold { egui::epaint::text::VariationCoords::new([(b"wght", 700.0)]) } else { Default::default() };
+    egui::TextFormat { font_id: egui::FontId::new(size, family), color, italics: style.italic, coords, ..Default::default() }
+}
+
+/// Report missing Indic code points in the default editor font without
+/// substituting anything in the document. Unicode script names identify the
+/// affected ranges even when the font cannot display a native sample.
+pub(crate) fn missing_scripts(ctx: &egui::Context, title: &str, blocks: &[notecraft_formats::Block]) -> Vec<&'static str> {
+    use notecraft_formats::Block;
+    const SCRIPTS: [&str; 10] = ["Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam", "Sinhala"];
+    // Inspect parsed runs so encoded text counts and markup and link destinations do not.
+    // Deduplicate before asking the font system, and skip it entirely for unrelated scripts.
+    let mut letters = BTreeSet::new();
+    let mut scan = |text: &str| {
+        if !text.is_ascii() {
+            letters.extend(text.chars().filter(|c| ('\u{0900}'..='\u{0DFF}').contains(c)));
+        }
+    };
+    scan(title);
+    for block in blocks {
+        match block {
+            Block::Paragraph(spans, _) | Block::Heading { spans, .. } | Block::Item { spans, .. } | Block::Quote(spans, _) => {
+                for span in spans {
+                    scan(&span.text);
+                }
+            }
+            Block::Table { head, rows, .. } => {
+                for span in head.iter().chain(rows.iter().flatten()).flatten() {
+                    scan(&span.text);
+                }
+            }
+            Block::Code { text, .. } | Block::MathBlock(text, _) => scan(text),
+            Block::Image { alt, .. } | Block::Drawing { alt, .. } => scan(alt),
+            Block::Rule(_) => {}
+        }
+    }
+    if letters.is_empty() {
+        return Vec::new();
+    }
+    let mut missing = BTreeSet::new();
+    let font = egui::FontId::proportional(14.0);
+    ctx.fonts_mut(|fonts| {
+        for c in letters {
+            let script = SCRIPTS[(c as usize - 0x0900) / 128];
+            if !missing.contains(script) && !fonts.has_glyph(&font, c) {
+                missing.insert(script);
+            }
+        }
+    });
+    missing.into_iter().collect()
 }
 
 pub fn page_families(blocks: &[notecraft_formats::Block]) -> BTreeSet<String> {
@@ -285,8 +355,13 @@ fn system_emoji_face() -> Option<Vec<u8>> {
 
 /// Whether the interface is drawn in Chinese on this thread.
 fn chinese_interface() -> bool {
-    crate::i18n::current_code().starts_with("zh")
+    // The browser adds its CJK font after first paint. A language change has no
+    // system face to swap there, and replacing the atlas would discard the download.
+    !cfg!(target_arch = "wasm32") && crate::i18n::current_code().starts_with("zh")
 }
+
+/// The name Ubuntu Regular, the interface's Latin, Greek and Cyrillic face, goes by inside egui.
+pub const INTERFACE_NAME: &str = "ubuntu-regular";
 
 /// The name the Windows Chinese interface face goes by inside egui.
 pub const CHINESE_UI_NAME: &str = "system-chinese-ui";
@@ -317,6 +392,11 @@ pub fn definitions() -> egui::FontDefinitions {
 /// a character it lacks still falls through to the bundled face.
 fn definitions_with(chinese: Option<Vec<u8>>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
+    // Ubuntu Regular in front of egui's Ubuntu Light (issue #841), placed and sized as egui
+    // places and sizes the Light face, so only the strokes change.
+    let tweak = fonts.font_data.get("Ubuntu-Light").map(|light| light.tweak.clone()).unwrap_or_default();
+    fonts.font_data.insert(INTERFACE_NAME.to_owned(), Arc::new(egui::FontData::from_static(notecraft_text::fonts::INTERFACE).tweak(tweak)));
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, INTERFACE_NAME.to_owned());
     // Emoji come from the operating system's own emoji face, read at run time and never
     // bundled. It goes before our faces, so the faces we ship stay last, in order. On Windows
     // that is Segoe UI Emoji; elsewhere there is none yet.
@@ -345,12 +425,25 @@ fn definitions_with(chinese: Option<Vec<u8>>) -> egui::FontDefinitions {
                 fonts.families.entry(family).or_default().push(CHINESE_UI_NAME.to_owned());
             }
         }
-        fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_static(bytes)));
+        let mut face = egui::FontData::from_static(bytes);
+        // Noto Sans Hebrew defaults to Thin (wght=100). Select Regular, as for Latin,
+        // without changing the bundled font bytes, fallback order or the document font pipeline.
+        if name == "noto-sans-hebrew" {
+            face.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", 400.0)]);
+        }
+        fonts.font_data.insert(name.to_owned(), Arc::new(face));
         // Last in each list: a fallback, used only for characters the faces before it lack.
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts.families.entry(family).or_default().push(name.to_owned());
         }
     }
+    // The default Ubuntu face is static. Give weighted titles a variable Latin
+    // face while retaining all of the normal script and emoji fallbacks.
+    let weighted_name = WEIGHTED_TITLE_FAMILY.to_owned();
+    fonts.font_data.insert(weighted_name.clone(), Arc::new(egui::FontData::from_static(include_bytes!("../../../assets/fonts/NotoSans.ttf"))));
+    let mut title_faces = vec![weighted_name];
+    title_faces.extend(fonts.families.get(&egui::FontFamily::Proportional).into_iter().flatten().cloned());
+    fonts.families.insert(egui::FontFamily::Name(WEIGHTED_TITLE_FAMILY.into()), title_faces);
     // The KaTeX maths faces, each in a family of its own, `katex-<face>`: an equation names the
     // face a glyph comes from, and nothing falls back to them or from them.
     for (face, bytes) in notecraft_text::katex::FACES {
@@ -393,6 +486,43 @@ pub fn install_once(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bold_title_uses_a_real_weight_in_both_layout_directions() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut style = notecraft_model::StyleDef::new(24.0);
+            style.bold = true;
+            style.italic = true;
+            let format = page_title_format(ui, 24.0, egui::Color32::LIGHT_BLUE, &style);
+            assert_eq!(format.font_id.family, egui::FontFamily::Name(WEIGHTED_TITLE_FAMILY.into()));
+            assert_eq!(format.coords, egui::epaint::text::VariationCoords::new([(b"wght", 700.0)]));
+            let first_face = ui.fonts(|f| f.definitions().font_data[WEIGHTED_TITLE_FAMILY].clone());
+            assert!(
+                first_face
+                    .variation_axes()
+                    .iter()
+                    .any(|axis| axis.tag == egui::epaint::text::Tag::from_u32(u32::from_be_bytes(*b"wght")) && axis.range.max >= 700.0)
+            );
+            for (text, rtl) in [("Notebook", false), ("שלום", true)] {
+                let align = if rtl { egui::Align::RIGHT } else { egui::Align::LEFT };
+                let galley = crate::bidi::title_galley(ui, text, &format, 360.0, align, rtl);
+                let used = &galley.job.sections[0].format;
+                assert_eq!(used.coords, format.coords);
+                assert_eq!(used.color, format.color);
+                assert!(used.italics);
+                assert_eq!(used.font_id, format.font_id);
+                if rtl {
+                    let pieces = [(0..text.len(), format.clone())];
+                    let (painted, _) = crate::bidi::runs(ui, text, &pieces, 24.0, 360.0, Some(notecraft_model::Dir::Rtl));
+                    assert!(!painted.is_empty());
+                    assert!(painted.iter().all(|run| run.galley.job.sections.iter().all(|section| section.format.coords == format.coords)));
+                }
+            }
+        });
+        frame.textures_delta.clear();
+    }
 
     #[test]
     fn page_font_requests_cover_tables_and_report_missing_families() {
@@ -513,6 +643,49 @@ mod tests {
     }
 
     #[test]
+    fn the_interface_draws_latin_text_in_ubuntu_regular_with_the_lights_line_height() {
+        // Issue #841: egui's Ubuntu Light is a thin weight, and the interface looked faint and
+        // blurry next to the system's text. Ubuntu Regular, the same family one weight up, goes
+        // first; Ubuntu Light stays behind it, and code keeps its fixed-width face.
+        let fonts = definitions_with(None);
+        assert!(fonts.font_data.contains_key(INTERFACE_NAME), "the face is registered");
+        let proportional = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+        assert_eq!(proportional.first().map(String::as_str), Some(INTERFACE_NAME), "it is the first proportional face");
+        assert_eq!(proportional.get(1).map(String::as_str), Some("Ubuntu-Light"), "egui's face stays just behind it");
+        let monospace = fonts.families.get(&egui::FontFamily::Monospace).cloned().unwrap_or_default();
+        assert!(!monospace.iter().any(|n| n == INTERFACE_NAME), "code keeps its fixed-width face");
+
+        // The point of the same family: a line is exactly as tall as before, so nothing in the
+        // window moves. Only the strokes are heavier.
+        let row_height = |fonts: egui::FontDefinitions| {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts);
+            let mut height = 0.0;
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                height = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(13.0)));
+            });
+            output.drop_without_applying_deltas();
+            height
+        };
+        assert_eq!(row_height(definitions_with(None)), row_height(egui::FontDefinitions::default()), "the line height is unchanged");
+    }
+
+    #[test]
+    fn the_hebrew_fallback_uses_regular_weight_without_changing_other_faces() {
+        let fonts = definitions_with(None);
+        let expected = egui::epaint::text::VariationCoords::new([(b"wght", 400.0)]);
+        for (name, bytes) in BUNDLED {
+            let face = fonts.font_data.get(name).expect("bundled face");
+            assert_eq!(face.bytes(), bytes, "font bytes are unchanged");
+            if name == "noto-sans-hebrew" {
+                assert_eq!(face.tweak.coords, expected, "Hebrew should not render at the variable face's Thin default");
+            } else {
+                assert_eq!(face.tweak, egui::epaint::text::FontTweak::default(), "other scripts are unchanged");
+            }
+        }
+    }
+
+    #[test]
     fn a_chinese_interface_face_goes_just_before_the_bundled_cjk_face() {
         // Issue #788. Real font bytes stand in for Microsoft YaHei, which only Windows has.
         let fonts = definitions_with(Some(notecraft_text::fonts::CJK.to_vec()));
@@ -536,7 +709,7 @@ mod tests {
         assert_eq!(installed_for_chinese(&ctx), Some(false));
         crate::i18n::set_current("zh");
         install_once(&ctx);
-        assert_eq!(installed_for_chinese(&ctx), Some(true), "the Chinese face follows the interface language");
+        assert_eq!(installed_for_chinese(&ctx), Some(!cfg!(target_arch = "wasm32")), "only native installations follow the interface language");
         crate::i18n::set_current("en");
         install_once(&ctx);
         assert_eq!(installed_for_chinese(&ctx), Some(false));
@@ -546,8 +719,8 @@ mod tests {
 
     #[test]
     fn a_context_with_them_has_the_glyphs_and_one_without_does_not() {
-        // One word per script: Arabic, Persian, Urdu, Hebrew, Hindi, Chinese, Japanese, Korean.
-        const WORDS: [&str; 8] = ["مرحبا", "سلام", "خوش آمدید", "שלום", "नमस्ते", "你好", "こんにちは", "안녕하세요"];
+        // One word per script: Arabic, Persian, Urdu, Hebrew, Hindi, Georgian, Chinese, Japanese, Korean.
+        const WORDS: [&str; 9] = ["مرحبا", "سلام", "خوش آمدید", "שלום", "नमस्ते", "გამარჯობა", "你好", "こんにちは", "안녕하세요"];
         let plain = egui::Context::default();
         let mut out = plain.run_ui(egui::RawInput::default(), |_| {});
         out.textures_delta.clear();

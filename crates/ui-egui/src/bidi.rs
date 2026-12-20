@@ -122,6 +122,25 @@ pub struct Drawn {
 /// `page` is the page's direction, which decides the line's own when it has no mark (see
 /// [`based`]).
 pub fn runs(ui: &Ui, text: &str, pieces: &[Piece], size: f32, max_width: f32, page: Option<notecraft_model::Dir>) -> (Vec<Drawn>, Vec2) {
+    runs_impl(ui, text, pieces, size, max_width, page, false)
+}
+
+// Static labels have no caret to map back to a galley. Apply the resolved odd bidi level
+// to mirrored punctuation here, rather than relying on egui to guess the direction of a
+// fragment containing just a bracket. The page editor continues to use its original runs.
+fn label_runs(ui: &Ui, text: &str, pieces: &[Piece], size: f32, max_width: f32, page: Option<notecraft_model::Dir>) -> (Vec<Drawn>, Vec2) {
+    runs_impl(ui, text, pieces, size, max_width, page, true)
+}
+
+fn runs_impl(
+    ui: &Ui,
+    text: &str,
+    pieces: &[Piece],
+    size: f32,
+    max_width: f32,
+    page: Option<notecraft_model::Dir>,
+    labels: bool,
+) -> (Vec<Drawn>, Vec2) {
     let Some(split) = split(text, size, max_width, page) else { return (Vec::new(), Vec2::ZERO) };
     let space = space_width(ui, size);
     let mut out: Vec<Drawn> = Vec::new();
@@ -136,7 +155,7 @@ pub fn runs(ui: &Ui, text: &str, pieces: &[Piece], size: f32, max_width: f32, pa
             let lead = whole.len() - whole.trim_start_matches(' ').len();
             let trail = whole.len() - whole.trim_end_matches(' ').len();
             let inner = run.text.start + lead..run.text.end.saturating_sub(trail).max(run.text.start + lead);
-            let galley_of = |ui: &Ui, range: std::ops::Range<usize>| -> Option<std::sync::Arc<egui::Galley>> {
+            let galley_of = |ui: &Ui, range: std::ops::Range<usize>, mirror: bool| -> Option<std::sync::Arc<egui::Galley>> {
                 let mut job = LayoutJob { halign: Align::LEFT, keep_trailing_whitespace: true, ..LayoutJob::default() };
                 for (piece, format) in pieces {
                     let (a, b) = (piece.start.max(range.start), piece.end.min(range.end));
@@ -144,7 +163,15 @@ pub fn runs(ui: &Ui, text: &str, pieces: &[Piece], size: f32, max_width: f32, pa
                         continue;
                     }
                     if let Some(part) = text.get(a..b) {
-                        job.append(part, 0.0, format.clone());
+                        if mirror {
+                            // UAX #9 L4: choose the mirrored glyph in a resolved RTL run.
+                            // This fragment is a grapheme containing mirrored punctuation;
+                            // it is not sent through egui as a second RTL word.
+                            let display: String = part.chars().map(|c| unicode_bidi_mirroring::get_mirrored(c).unwrap_or(c)).collect();
+                            job.append(&display, 0.0, format.clone());
+                        } else {
+                            job.append(part, 0.0, format.clone());
+                        }
                     }
                 }
                 (!job.sections.is_empty()).then(|| ui.fonts_mut(|f| f.layout_job(job)))
@@ -163,13 +190,25 @@ pub fn runs(ui: &Ui, text: &str, pieces: &[Piece], size: f32, max_width: f32, pa
                 // the same reason the gaps round a run are.
                 let mut right = run.x + run.width - lead as f32 * space;
                 for (word, gap) in words_of(text, inner.clone()) {
-                    let Some(galley) = galley_of(ui, word.clone()) else { continue };
-                    let width = galley.rect.width();
-                    placed.push((right - width, galley, word, true));
-                    right -= width + gap as f32 * space;
+                    // Keep joining letters together. Isolate only mirrorable graphemes
+                    // in static labels so font fallback cannot make them face the wrong way.
+                    if labels {
+                        for (chunk, mirror) in mirror_chunks(text, word) {
+                            let Some(galley) = galley_of(ui, chunk.clone(), mirror) else { continue };
+                            let width = galley.rect.width();
+                            placed.push((right - width, galley, chunk, true));
+                            right -= width;
+                        }
+                        right -= gap as f32 * space;
+                    } else {
+                        let Some(galley) = galley_of(ui, word.clone(), false) else { continue };
+                        let width = galley.rect.width();
+                        placed.push((right - width, galley, word, true));
+                        right -= width + gap as f32 * space;
+                    }
                 }
             } else {
-                let Some(galley) = galley_of(ui, inner.clone()) else { continue };
+                let Some(galley) = galley_of(ui, inner.clone(), false) else { continue };
                 placed.push((run.x + lead as f32 * space, galley, inner, false));
             }
         }
@@ -187,6 +226,31 @@ pub fn runs(ui: &Ui, text: &str, pieces: &[Piece], size: f32, max_width: f32, pa
         }
     }
     (out, size_used)
+}
+
+/// Split an RTL label word into shaping chunks at mirrorable grapheme boundaries.
+/// Parley has already resolved the direction of the run; this is rendering only.
+/// Keeping the original byte ranges also keeps the logical label separate from the paint.
+fn mirror_chunks(text: &str, range: std::ops::Range<usize>) -> Vec<(std::ops::Range<usize>, bool)> {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let mut chunks = Vec::new();
+    let mut start = range.start;
+    for (offset, cluster) in text[range.clone()].grapheme_indices(true) {
+        if !cluster.chars().any(|c| unicode_bidi_mirroring::get_mirrored(c).is_some()) {
+            continue;
+        }
+        let at = range.start + offset;
+        if start < at {
+            chunks.push((start..at, false));
+        }
+        let end = at + cluster.len();
+        chunks.push((at..end, true));
+        start = end;
+    }
+    if start < range.end {
+        chunks.push((start..range.end, false));
+    }
+    chunks
 }
 
 /// The words of a range, each with the number of spaces that follow it.
@@ -309,7 +373,7 @@ pub fn line_at(ui: &Ui, painter: &egui::Painter, at: Pos2, align: Align2, text: 
     }
     let pieces = [(0..text.len(), TextFormat { font_id: font.clone(), color, ..TextFormat::default() })];
     // Nothing to wrap against: a label is one line, however long it is.
-    let (drawn, _) = runs(ui, text, &pieces, size, f32::INFINITY, page);
+    let (drawn, _) = label_runs(ui, text, &pieces, size, f32::INFINITY, page);
     let left = drawn.iter().map(|d| d.at.x).fold(f32::INFINITY, f32::min);
     let right = drawn.iter().map(|d| d.at.x + d.galley.rect.width()).fold(f32::NEG_INFINITY, f32::max);
     let tall = drawn.iter().map(|d| d.galley.rect.height()).fold(0.0_f32, f32::max);
@@ -322,6 +386,110 @@ pub fn line_at(ui: &Ui, painter: &egui::Painter, at: Pos2, align: Align2, text: 
     paint_with(painter, box_.min - vec2(left, 0.0), &drawn);
 }
 
+/// A non-editable, one-line atom, painted by the same bidi path as tree names.
+pub(crate) fn ui_label_atom(ui: &Ui, text: impl Into<String>, style: egui::TextStyle, color: Option<Color32>) -> egui::Atom<'static> {
+    label_atom(ui, text.into(), style, color, false)
+}
+
+/// Ask the atom layout for the actual inner width after the widget's frame and padding.
+/// Paint atoms declare a fixed size and cannot shrink by themselves. A sizing closure
+/// keeps the hint on one line, and allows a button's longer label to wrap in its popup.
+fn label_atom(ui: &Ui, text: String, style: egui::TextStyle, color: Option<Color32>, wrap: bool) -> egui::Atom<'static> {
+    use egui::AtomExt as _;
+    if !paints(&text, None) {
+        return text.into();
+    }
+    let font = style.resolve(ui.style());
+    let size = font.size;
+    let natural = line_width(ui, &text, size, None);
+    let height = ui.fonts_mut(|f| f.row_height(&font));
+    egui::AtomKind::closure(move |ui, args| {
+        let width = natural.min(args.available_size.x.max(0.0));
+        let intrinsic_size = vec2(natural, height);
+        if wrap && natural > width && width > 0.0 {
+            let pieces = [(0..text.len(), TextFormat { font_id: font.clone(), color: Color32::PLACEHOLDER, ..TextFormat::default() })];
+            let (drawn, used) = label_runs(ui, &text, &pieces, size, width, None);
+            let paint: egui::AtomPaint<'static> = std::sync::Arc::new(move |ui, args| {
+                let painter = ui.painter_at(args.rect);
+                let color = color.unwrap_or(args.fallback_text_color);
+                for d in &drawn {
+                    let at = args.rect.min + d.at - vec2(d.galley.rect.min.x, 0.0);
+                    painter.galley(at, d.galley.clone(), color);
+                }
+            });
+            return egui::IntoSizedResult { intrinsic_size, sized: egui::SizedAtomKind::Paint { paint, size: vec2(width, used.y.max(height)) } };
+        }
+        let paint: egui::AtomPaint<'static> = std::sync::Arc::new(move |ui, args| {
+            let painter = ui.painter_at(args.rect);
+            // A clipped RTL hint keeps its beginning in view; the full logical hint
+            // is still announced by the text edit's accessibility information.
+            let (at, align) =
+                if width < natural { (args.rect.right_center(), Align2::RIGHT_CENTER) } else { (args.rect.left_center(), Align2::LEFT_CENTER) };
+            line_at(ui, &painter, at, align, &text, size, color.unwrap_or(args.fallback_text_color), None);
+        });
+        egui::IntoSizedResult { intrinsic_size, sized: egui::SizedAtomKind::Paint { paint, size: vec2(width, height) } }
+    })
+    .atom_shrink(true)
+}
+
+/// A translated button retains egui's interaction and the original logical accessible name.
+pub(crate) fn ui_button(ui: &mut Ui, text: &str, selected: Option<bool>, enabled: bool) -> egui::Response {
+    let rtl = paints(text, None);
+    let atom = label_atom(ui, text.to_owned(), egui::TextStyle::Button, None, true);
+    let button = match selected {
+        Some(on) => egui::Button::selectable(on, atom),
+        None => egui::Button::new(atom),
+    };
+    let response = ui.add_enabled(enabled, if rtl { button.wrap() } else { button });
+    if selected == Some(true) {
+        let line = response.rect.shrink2(egui::vec2(4.0, 1.0));
+        ui.painter().hline(line.x_range(), line.bottom(), egui::Stroke::new(1.5, ui.visuals().selection.stroke.color));
+    }
+    if rtl {
+        response.widget_info(|| match selected {
+            Some(on) => egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), on, text),
+            None => egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), text),
+        });
+    }
+    response
+}
+
+/// A read-only interface label. The LTR case uses the native widget; a bidi label keeps
+/// its logical accessibility text, uses the same run layout as the page and wraps when needed.
+pub(crate) fn ui_label(ui: &mut Ui, text: &str, style: egui::TextStyle, color: Option<Color32>) -> egui::Response {
+    if !paints(text, None) {
+        let mut rich = egui::RichText::new(text).text_style(style);
+        if let Some(color) = color {
+            rich = rich.color(color);
+        }
+        return ui.label(rich);
+    }
+    let font = style.resolve(ui.style());
+    let size = font.size;
+    let color = color.unwrap_or_else(|| ui.visuals().text_color());
+    let height = ui.fonts_mut(|f| f.row_height(&font));
+    let natural = line_width(ui, text, size, None);
+    let available = ui.available_width().max(1.0);
+    let response = if natural <= available && !text.contains('\n') {
+        let (rect, response) = ui.allocate_exact_size(vec2(natural, height), egui::Sense::hover());
+        line_at(ui, &ui.painter_at(rect), rect.left_center(), Align2::LEFT_CENTER, text, size, color, None);
+        response
+    } else {
+        let pieces = [(0..text.len(), TextFormat { font_id: font, color, ..TextFormat::default() })];
+        let (drawn, used) = label_runs(ui, text, &pieces, size, available, None);
+        let (rect, response) = ui.allocate_exact_size(vec2(available, used.y.max(height)), egui::Sense::hover());
+        paint_with(&ui.painter_at(rect), rect.min, &drawn);
+        response
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, response.enabled(), text));
+    response
+}
+
+pub(crate) fn ui_weak(ui: &mut Ui, text: &str) -> egui::Response {
+    let color = ui.visuals().weak_text_color();
+    ui_label(ui, text, egui::TextStyle::Body, Some(color))
+}
+
 /// How wide `text` is when [`line_at`] draws it on one line at `size` points. Measured through
 /// the same runs `line_at` paints, so a title cut to a width is cut to the width it is drawn at
 /// (issue #371); plain text is measured as a label is.
@@ -331,7 +499,7 @@ pub fn line_width(ui: &Ui, text: &str, size: f32, page: Option<notecraft_model::
         return ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, Color32::WHITE).rect.width());
     }
     let pieces = [(0..text.len(), TextFormat { font_id: font, color: Color32::WHITE, ..TextFormat::default() })];
-    let (drawn, _) = runs(ui, text, &pieces, size, f32::INFINITY, page);
+    let (drawn, _) = label_runs(ui, text, &pieces, size, f32::INFINITY, page);
     let left = drawn.iter().map(|d| d.at.x).fold(f32::INFINITY, f32::min);
     let right = drawn.iter().map(|d| d.at.x + d.galley.rect.width()).fold(f32::NEG_INFINITY, f32::max);
     if left.is_finite() && right.is_finite() { right - left } else { 0.0 }
@@ -373,7 +541,7 @@ pub fn show(
     align: Option<notecraft_model::justify::Align>,
     selected: Option<Selected>,
 ) -> Rect {
-    show_with_hit(ui, text, pieces, size, max_width, page, justify, align, selected, None).0
+    show_with_hit(ui, text, pieces, size, max_width, page, justify, align, selected, [None, None]).0
 }
 
 /// Draw a paragraph and optionally hit-test it with the same stretched text and origin.
@@ -388,8 +556,8 @@ pub(crate) fn show_with_hit(
     justify: Option<Strength>,
     align: Option<notecraft_model::justify::Align>,
     selected: Option<Selected>,
-    tap: Option<egui::Pos2>,
-) -> (Rect, Option<usize>) {
+    taps: [Option<egui::Pos2>; 2],
+) -> (Rect, [Option<usize>; 2]) {
     // A justified paragraph is drawn from its stretched words, but it is still the words
     // the writer typed that a screen reader is told and that the page file holds: a tatweel
     // is the shape of a join, not a letter anybody meant to write.
@@ -429,12 +597,14 @@ pub(crate) fn show_with_hit(
             ui.painter().rect_filled(band.translate(origin.to_vec2()), 1.0, sel.color);
         }
     }
-    let character = tap.filter(|&at| rect.contains(at)).map(|at| {
-        let stretched_byte = hit(&long, at - origin, size, max_width, page);
-        original_chars_before(text, &long, stretched_byte)
+    let characters = taps.map(|tap| {
+        tap.filter(|&at| rect.contains(at)).map(|at| {
+            let stretched_byte = drawn_hit(&long, &drawn, at - origin).unwrap_or_else(|| hit(&long, at - origin, size, max_width, page));
+            original_chars_before(text, &long, stretched_byte)
+        })
     });
     paint(ui, origin, &drawn);
-    (rect, character)
+    (rect, characters)
 }
 
 // Count original characters up to this rendered position, ignoring only inserted joins.
@@ -642,9 +812,207 @@ fn chars_before(text: &str, run: &std::ops::Range<usize>, at: usize) -> usize {
     text.get(start..at.min(run.end)).map(|s| s.chars().count()).unwrap_or(0)
 }
 
+/// Map a tap back through the painted runs, not the unstyled shaping layout.
+fn drawn_hit(text: &str, drawn: &[Drawn], point: Vec2) -> Option<usize> {
+    fn distance(value: f32, start: f32, length: f32) -> f32 {
+        (start - value).max(value - (start + length)).max(0.0)
+    }
+
+    // If differently sized runs overlap, the last painted one is on top.
+    let run = drawn.iter().rev().min_by(|a, b| {
+        let y = |d: &Drawn| distance(point.y, d.at.y, d.galley.rect.height());
+        let x = |d: &Drawn| distance(point.x, d.at.x, d.galley.rect.width());
+        y(a).total_cmp(&y(b)).then_with(|| x(a).total_cmp(&x(b)))
+    })?;
+    let logical = text.get(run.text.clone())?;
+    let row = run.galley.rows.first()?;
+    let advancing: Vec<_> = row.glyphs.iter().filter(|glyph| glyph.advance_width > 0.0).map(|glyph| glyph.pos.x - run.galley.rect.min.x).collect();
+    let left = point.x - run.at.x;
+    logical
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain(std::iter::once(logical.len()))
+        .enumerate()
+        .filter(|&(_, byte)| !inside_a_letter(text, run.text.start + byte))
+        .min_by(|&(a, _), &(b, _)| {
+            let x = |count: usize| {
+                let count = count.min(advancing.len());
+                let index = if run.rtl { advancing.len() - count } else { count };
+                advancing.get(index).copied().unwrap_or(run.galley.rect.width())
+            };
+            (x(a) - left).abs().total_cmp(&(x(b) - left).abs())
+        })
+        .map(|(_, byte)| run.text.start + byte)
+}
+
 /// The run a byte belongs to, preferring the one it starts inside.
 fn run_of(drawn: &[Drawn], at: usize) -> Option<&Drawn> {
     drawn.iter().find(|d| d.text.contains(&at)).or_else(|| drawn.iter().find(|d| d.text.end == at)).or_else(|| drawn.last())
+}
+
+/// The invisible TextEdit counts one cursor stop per glyph. Shaping can
+/// produce extra zero-width glyphs in Hebrew and Arabic, so a double press
+/// can otherwise try to select a word past the end of the string. Keep the
+/// real text in logical order for AccessKit. Only this editor's copy changes:
+/// the visible runs keep all their marks and the font cache stays untouched.
+pub(crate) fn title_galley(ui: &Ui, text: &str, format: &TextFormat, width: f32, align: Align, rtl: bool) -> std::sync::Arc<egui::Galley> {
+    use std::sync::Arc;
+    let mut job = LayoutJob { halign: align, keep_trailing_whitespace: true, ..LayoutJob::default() };
+    job.wrap.max_width = width;
+    job.append(text, 0.0, format.clone());
+    let mut galley = ui.fonts_mut(|f| f.layout_job(job));
+    if !rtl {
+        return galley;
+    }
+    let mut excess = galley.end().index.0.saturating_sub(text.chars().count());
+    let mut chars = text.chars();
+    for row in &mut Arc::make_mut(&mut galley).rows {
+        let glyphs = &mut Arc::make_mut(&mut row.row).glyphs;
+        glyphs.retain_mut(|glyph| {
+            if excess > 0 && glyph.advance_width == 0.0 {
+                excess -= 1;
+                return false;
+            }
+            let Some(ch) = chars.next() else { return false };
+            glyph.chr = ch;
+            true
+        });
+        if row.ends_with_newline {
+            chars.next();
+        }
+    }
+    galley
+}
+
+/// TextEdit interprets each run of native edits, including selection commands,
+/// paste, IME and undo. Split only at visual arrows so that each step sees
+/// exactly the buffer and cursor produced by the edits before it.
+pub(crate) fn title_arrows(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &mut String,
+    size: f32,
+    width: f32,
+    page: Option<notecraft_model::Dir>,
+    mut edit: impl FnMut(&mut Ui, &mut String),
+) {
+    use egui::{
+        Event, Key, TextEdit,
+        text::{CCursor, CCursorRange},
+    };
+    let arrow = |event: &Event| match event {
+        Event::Key { key: key @ (Key::ArrowLeft | Key::ArrowRight), pressed: true, modifiers, .. }
+            if modifiers.is_none() || modifiers.shift_only() =>
+        {
+            Some((*key == Key::ArrowRight, modifiers.shift))
+        }
+        _ => None,
+    };
+    let Some(events) = ui.input_mut(|input| {
+        let last = input.events.iter().rposition(|event| arrow(event).is_some())?;
+        let trailing = input.events.split_off(last + 1);
+        Some(std::mem::replace(&mut input.events, trailing))
+    }) else {
+        return;
+    };
+
+    let mut edits = Vec::new();
+    let mut other = Vec::new();
+    for event in events {
+        let Some((right, extend)) = arrow(&event) else {
+            match event {
+                Event::Key { pressed: true, .. }
+                | Event::Text(_)
+                | Event::Paste(_)
+                | Event::Cut
+                | Event::Copy
+                | Event::Ime(_)
+                | Event::AccessKitActionRequest(_) => edits.push(event),
+                _ => other.push(event),
+            }
+            continue;
+        };
+        if !edits.is_empty() {
+            // Use the same widget and state at the same position. Only the
+            // final pass takes space in the page or sees the trailing input.
+            ui.input_mut(|i| std::mem::swap(&mut i.events, &mut edits));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()));
+            edit(&mut child, text);
+            ui.input_mut(|i| std::mem::swap(&mut i.events, &mut edits));
+            edits.clear();
+        }
+        let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::end_of_str(text)));
+        let at = crate::pageedit::byte_of(text, range.primary.index.0);
+        let anchor = (!extend && !range.is_empty()).then(|| crate::pageedit::byte_of(text, range.secondary.index.0));
+        let target = horizontal_target(text, at, anchor, right, size, width, page);
+        let caret = CCursor::new(crate::pageedit::chars_of(text, target));
+        let moved = if extend { CCursorRange::two(range.secondary, caret) } else { CCursorRange::one(caret) };
+        state.cursor.set_char_range(Some(moved));
+        state.store(ui.ctx(), id);
+    }
+    ui.input_mut(|input| {
+        other.append(&mut input.events);
+        input.events = other;
+    });
+}
+
+/// Put the title's selection, caret and glyphs on the same runs, focused or not.
+/// Keep the pointer's logical selection in TextEdit for the next edit.
+pub(crate) fn title(
+    ui: &Ui,
+    text: &str,
+    format: &TextFormat,
+    page: Option<notecraft_model::Dir>,
+    t: &Tokens,
+    out: &mut egui::text_edit::TextEditOutput,
+    mut cursor: egui::text_selection::TextCursorState,
+) {
+    let r = &out.response;
+    let origin = r.rect.min;
+    let width = r.rect.width();
+    let size = format.font_id.size;
+    let pieces = [(0..text.len(), format.clone())];
+    let (drawn, _) = runs(ui, text, &pieces, size, width, page);
+    let mut bar = None;
+    if r.has_focus()
+        && let Some(mut range) = out.cursor_range
+    {
+        // Replay egui's press/drag logic from the cursor before TextEdit
+        // hit-tested its hidden galley. Only the hit position differs. This
+        // keeps the original word or line anchored throughout a drag.
+        if let Some(p) = r.interact_pointer_pos() {
+            let byte = hit(text, p - origin, size, width, page);
+            let at = egui::text::CCursor::new(crate::pageedit::chars_of(text, byte));
+            let handled = cursor.pointer_interaction(ui, r, at, &out.galley, ui.is_being_dragged(r.id));
+            // A click can focus the field on release, without a focused press.
+            if !handled && r.clicked() && !ui.input(|i| i.modifiers.shift) {
+                cursor.set_char_range(Some(egui::text::CCursorRange::one(at)));
+            }
+            if (handled || r.clicked())
+                && let Some(corrected) = cursor.char_range()
+            {
+                range = corrected;
+                out.state.cursor = cursor;
+                out.state.clone().store(ui.ctx(), r.id);
+                out.cursor_range = Some(range);
+            }
+        }
+        let at = crate::pageedit::byte_of(text, range.primary.index.0);
+        let anchor = crate::pageedit::byte_of(text, range.secondary.index.0);
+        for band in selection_in(text, &drawn, anchor, at, size, space_width(ui, size)) {
+            ui.painter().rect_filled(band.translate(origin.to_vec2()), 1.0, t.selection);
+        }
+        bar = caret_in(text, &drawn, at, size);
+    }
+    paint(ui, origin, &drawn);
+    if let Some(bar) = bar {
+        let bar = bar.translate(origin.to_vec2());
+        ui.painter().rect_filled(bar, 0.0, t.accent);
+        if crate::input_language::is_rtl() {
+            crate::pageedit::paint_rtl_input_marker(ui, bar);
+        }
+    }
 }
 
 /// Where the caret belongs on a line, in the drawn runs' own space.
@@ -771,6 +1139,20 @@ fn inside_a_letter(text: &str, at: usize) -> bool {
 /// A stop is a boundary between letters: the insides of a letter are left out, so a step
 /// never lands between a letter and the mark that hangs on it.
 pub fn step(text: &str, at: usize, right: bool, size: f32, max_width: f32, page: Option<notecraft_model::Dir>) -> usize {
+    horizontal_target(text, at, None, right, size, max_width, page)
+}
+
+/// A plain arrow collapses a selection to its visual edge without stepping past it.
+/// The anchor may be on either side of the active end in a mixed-direction title.
+fn horizontal_target(
+    text: &str,
+    at: usize,
+    anchor: Option<usize>,
+    right: bool,
+    size: f32,
+    max_width: f32,
+    page: Option<notecraft_model::Dir>,
+) -> usize {
     let (laid, shift) = based(text, page);
     TEXT.with(|t| {
         let Ok(mut engine) = t.try_borrow_mut() else { return at };
@@ -780,6 +1162,12 @@ pub fn step(text: &str, at: usize, right: bool, size: f32, max_width: f32, page:
             (r.x0, r.y0)
         };
         let (here_x, here_y) = place(at);
+        if let Some(anchor) = anchor {
+            let (x, y) = place(anchor);
+            let anchor_is_right =
+                if (y - here_y).abs() <= 1.0 { x > here_x } else { (y > here_y) != notecraft_model::direction_in(text, page).is_rtl() };
+            return if anchor_is_right == right { anchor } else { at };
+        }
 
         // The nearest stop that is further along the line in the direction asked for. Only
         // stops on the same line are considered: a step off the end of one is a change of
@@ -869,6 +1257,29 @@ pub fn plain(text: &str, size: f32, t: &Tokens) -> Vec<Piece> {
 mod tests {
     use super::*;
     use crate::theme::Theme;
+
+    #[test]
+    fn styled_bidi_hit_uses_the_drawn_word_positions() {
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::fonts::install_once(ui.ctx());
+            let text = "שלום 123 עולם";
+            let pieces = [(0..text.len(), TextFormat { font_id: egui::FontId::proportional(38.0), italics: true, ..TextFormat::default() })];
+            let (drawn, _) = runs(ui, text, &pieces, 19.0, 300.0, Some(notecraft_model::Dir::Rtl));
+            let word = drawn.iter().find(|run| run.rtl && text[run.text.clone()].contains("שלום")).expect("drawn Hebrew word");
+            let logical = &text[word.text.clone()];
+            let byte = logical.char_indices().nth(2).expect("middle of word").0;
+            let x = word.at.x + x_in_run(&word.galley, 2, true);
+            let y = word.at.y + word.galley.rect.height() * 0.5;
+            assert_eq!(
+                drawn_hit(text, &drawn, vec2(x, y)),
+                Some(word.text.start + byte),
+                "point {x},{y}; runs {:?}",
+                drawn.iter().map(|run| (run.text.clone(), run.at, run.galley.rect)).collect::<Vec<_>>()
+            );
+        });
+        frame.textures_delta.clear();
+    }
 
     const PRICE: &str = "السعر 123 ريال";
 

@@ -28,6 +28,8 @@ type_complexity = "allow"
 # Shared with the host, so the payload code is tested on every CI run.
 [dependencies]
 zip = { workspace = true }
+# The zip deflate backend needs a flate2 backend; the default (miniz_oxide) is what craft-update uses.
+flate2 = "1"
 log = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -39,7 +41,7 @@ notecraft-setup = { path = "../apps/notecraft-setup" }
 egui = { workspace = true }
 # accesskit: egui's tree for TalkBack (#673). The vendored accesskit_winit finds the view TalkBack
 # explores through the Java activity (vendor/accesskit_winit/NOTECRAFT.md).
-eframe = { workspace = true, default-features = false, features = ["accesskit", "android-native-activity", "default_fonts", "wgpu"] }
+eframe = { workspace = true, default-features = false, features = ["accesskit", "android-native-activity", "default_fonts", "persistence", "wgpu"] }
 # Only to turn on its Android adapter, which it leaves off by default.
 accesskit_winit = { version = "0.34", default-features = false, features = ["accesskit_android", "rwh_06"] }
 # Only to name AndroidApp, which eframe takes in NativeOptions; the same winit eframe uses.

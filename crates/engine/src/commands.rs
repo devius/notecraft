@@ -300,7 +300,13 @@ fn node_delete(s: &mut Session, p: &Params) -> Result<Output, EngineError> {
         }
         ancestor = ancestor.parent().ok_or_else(|| EngineError::BadParam("that node is not inside a notebook".into()))?;
     };
-    Ok(Output::Count(recycle::delete(&notebook, &path)?))
+    let reviewed = match p.get("disposition").map(String::as_str) {
+        None => None,
+        Some("recycle") => Some(recycle::Disposition::Recycle),
+        Some("permanent") => Some(recycle::Disposition::Permanent),
+        Some(_) => return Err(EngineError::BadParam("disposition must be recycle or permanent".into())),
+    };
+    Ok(Output::Count(recycle::delete_reviewed(&notebook, &path, reviewed)?))
 }
 
 fn recycle_list(s: &mut Session, p: &Params) -> Result<Output, EngineError> {
@@ -652,7 +658,8 @@ fn default_format_set(s: &mut Session, p: &Params) -> Result<Output, EngineError
 }
 
 fn date_time_formats_set(s: &mut Session, p: &Params) -> Result<Output, EngineError> {
-    let formats = notecraft_model::time::StampFormats { date: req(p, "date")?.into(), time: req(p, "time")?.into() };
+    let between = p.get("between").cloned().unwrap_or_default();
+    let formats = notecraft_model::time::StampFormats { date: req(p, "date")?.into(), time: req(p, "time")?.into(), between };
     if !formats.is_valid() {
         return Err(EngineError::BadParam("Invalid date or time format".into()));
     }
@@ -676,6 +683,100 @@ fn draw_with_touch_set(s: &mut Session, p: &Params) -> Result<Output, EngineErro
     Ok(Output::None)
 }
 
+/// Draw > Pencil Case: what is in the case, `pen=<nib>|eraser=<id>|command=<id>|shape=<id>` in
+/// order.
+pub const PENCIL_CASE_KEY: &str = "pencil_case";
+/// Whether the pencil case is out: "true" or "false".
+pub const PENCIL_CASE_SHOWN_KEY: &str = "pencil_case_shown";
+/// Where the pencil case stands: `x,y,way,edge,open`, or empty until it is first put out.
+pub const PENCIL_CASE_PLACE_KEY: &str = "pencil_case_place";
+/// Whether choosing a tool folds the pencil case: "true" or "false".
+pub const PENCIL_CASE_AUTO_FOLD_KEY: &str = "pencil_case_auto_fold";
+/// No pencil case holds more than this. A case longer than the window scrolls.
+pub const PENCIL_CASE_MOST_ITEMS: usize = 48;
+
+fn true_or_false(value: &str, name: &str) -> Result<&'static str, EngineError> {
+    match value.trim() {
+        "true" => Ok("true"),
+        "false" => Ok("false"),
+        _ => Err(EngineError::BadParam(format!("{name} must be true or false"))),
+    }
+}
+
+/// The case's items, checked: each a known kind, a pen a readable nib, a shape one the pen can
+/// draw, an eraser or a command a plain name, none twice and no more than
+/// [`PENCIL_CASE_MOST_ITEMS`].
+fn pencil_case_items(text: &str) -> Result<String, EngineError> {
+    let bad = |why: String| EngineError::BadParam(format!("items: {why}"));
+    let mut items: Vec<String> = Vec::new();
+    for item in text.split('|').map(str::trim).filter(|i| !i.is_empty()) {
+        let (kind, value) = item.split_once('=').ok_or_else(|| bad(format!("{item} is not kind=value")))?;
+        let plain = |v: &str| !v.is_empty() && v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+        let item = match kind.trim() {
+            "pen" => format!("pen={}", notecraft_ink::rack::Nib::parse(value).ok_or_else(|| bad(format!("{value} is not a pen")))?.write()),
+            "shape" => format!("shape={}", notecraft_ink::shapes::Shape::parse(value).ok_or_else(|| bad(format!("{value} is not a shape")))?.id()),
+            "eraser" | "command" if plain(value.trim()) => format!("{}={}", kind.trim(), value.trim()),
+            _ => return Err(bad(format!("{item} is not a pen, shape, eraser or command"))),
+        };
+        if items.contains(&item) {
+            return Err(bad(format!("{item} is in twice")));
+        }
+        items.push(item);
+    }
+    if items.len() > PENCIL_CASE_MOST_ITEMS {
+        return Err(bad(format!("at most {PENCIL_CASE_MOST_ITEMS} things fit in the case")));
+    }
+    Ok(items.join("|"))
+}
+
+/// Where the case stands, checked: empty, or `x,y,way,edge,open`.
+fn pencil_case_place(text: &str) -> Result<String, EngineError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let fields: Vec<&str> = text.split(',').map(str::trim).collect();
+    let ok = match fields.as_slice() {
+        [x, y, way, edge, open] => {
+            x.parse::<f32>().is_ok_and(f32::is_finite)
+                && y.parse::<f32>().is_ok_and(f32::is_finite)
+                && matches!(*way, "vertical" | "horizontal")
+                && matches!(*edge, "left" | "right" | "top" | "bottom" | "none")
+                && matches!(*open, "open" | "folded")
+        }
+        _ => false,
+    };
+    if !ok {
+        return Err(EngineError::BadParam("place must be x,y,vertical|horizontal,left|right|top|bottom|none,open|folded".into()));
+    }
+    Ok(fields.join(","))
+}
+
+/// Draw > Pencil Case: keeps what is in the case, whether it is out, where it stands and whether
+/// it folds after use. Only the parameters given change; all are checked before any is kept.
+fn pencil_case_set(s: &mut Session, p: &Params) -> Result<Output, EngineError> {
+    let mut writes: Vec<(&str, String)> = Vec::new();
+    if let Some(v) = p.get("items") {
+        writes.push((PENCIL_CASE_KEY, pencil_case_items(v)?));
+    }
+    if let Some(v) = p.get("shown") {
+        writes.push((PENCIL_CASE_SHOWN_KEY, true_or_false(v, "shown")?.into()));
+    }
+    if let Some(v) = p.get("place") {
+        writes.push((PENCIL_CASE_PLACE_KEY, pencil_case_place(v)?));
+    }
+    if let Some(v) = p.get("auto_fold") {
+        writes.push((PENCIL_CASE_AUTO_FOLD_KEY, true_or_false(v, "auto_fold")?.into()));
+    }
+    if writes.is_empty() {
+        return Err(EngineError::BadParam("give at least one of items, shown, place or auto_fold".into()));
+    }
+    for (key, value) in writes {
+        s.settings.set(key, &value)?;
+    }
+    Ok(Output::None)
+}
+
 /// The picture file names a page holds (png, jpg and jpeg), in name order.
 fn picture_names(page: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = notecraft_store::assets::list(page)
@@ -690,9 +791,18 @@ fn picture_names(page: &std::path::Path) -> Vec<String> {
     names
 }
 
+/// Why [`ocr_refresh`] did not read one file of a page.
+enum Unread {
+    /// The models did not load, so no file can be read.
+    Models(EngineError),
+    /// This file could not be read, or its text not kept. The others still can be.
+    File(String),
+}
+
 /// Reads the text and boxes of each picture in a page, when the picture changed (criteria A4 and
 /// A5). The models come from the setting `ocr_models`: a folder with text-detection.onnx and
-/// text-recognition.onnx. Nothing is downloaded.
+/// text-recognition.onnx. Nothing is downloaded. A file that cannot be read does not stop the
+/// others: what was read is kept, and the error names each file that was not.
 fn ocr_refresh(s: &mut Session, p: &Params) -> Result<Output, EngineError> {
     let page = s.resolve(req(p, "path")?)?;
     let folder = models_setting(s).ok_or_else(|| {
@@ -701,36 +811,50 @@ fn ocr_refresh(s: &mut Session, p: &Params) -> Result<Output, EngineError> {
     // The models are loaded the first time something has to be read: a page whose pictures and
     // handwriting are as they were when last read reads nothing, and does not wait for them.
     let mut loaded: Option<std::sync::Arc<notecraft_ocr::OcrsReader>> = None;
-    let mut reader = || -> Result<std::sync::Arc<notecraft_ocr::OcrsReader>, EngineError> {
+    let mut reader = || -> Result<std::sync::Arc<notecraft_ocr::OcrsReader>, Unread> {
         if let Some(reader) = &loaded {
             return Ok(std::sync::Arc::clone(reader));
         }
-        let reader = cached_ocr_reader(&folder)?;
+        let reader = cached_ocr_reader(&folder).map_err(Unread::Models)?;
         loaded = Some(std::sync::Arc::clone(&reader));
         Ok(reader)
     };
     let (mut read, mut unchanged) = (0usize, 0usize);
+    let mut failed: Vec<String> = Vec::new();
+    let mut count = |name: &str, outcome: Result<bool, Unread>| {
+        match outcome {
+            Ok(true) => read += 1,
+            Ok(false) => unchanged += 1,
+            Err(Unread::File(why)) => failed.push(format!("{name}: {why}")),
+            Err(Unread::Models(e)) => return Err(e),
+        }
+        Ok(())
+    };
     for name in picture_names(&page) {
-        let picture = page.join("assets").join(&name);
-        if notecraft_ocr::current_text(&picture).map_err(|e| EngineError::BadParam(format!("{name}: {e:?}")))?.is_some() {
-            unchanged += 1;
-            continue;
-        }
-        match notecraft_ocr::refresh_companion(reader()?.as_ref(), &picture) {
-            Ok(notecraft_ocr::Refresh::Rewritten) => read += 1,
-            Ok(notecraft_ocr::Refresh::Unchanged) => unchanged += 1,
-            Err(e) => return Err(EngineError::BadParam(format!("{name}: {e:?}"))),
-        }
+        count(&name, refresh_picture(&page.join("assets").join(&name), &mut reader))?;
     }
     // The page's handwriting (issue #549), for search to find.
     for name in notecraft_store::page::ink_files(&page) {
-        if refresh_ink(&page, &name, &mut reader)? {
-            read += 1;
-        } else {
-            unchanged += 1;
-        }
+        count(&name, refresh_ink(&page, &name, &mut reader))?;
     }
-    Ok(Output::Text(format!("{read} read, {unchanged} unchanged")))
+    if failed.is_empty() {
+        Ok(Output::Text(format!("{read} read, {unchanged} unchanged")))
+    } else {
+        Err(EngineError::BadParam(format!("{read} read, {unchanged} unchanged, {} failed: {}", failed.len(), failed.join("; "))))
+    }
+}
+
+/// Reads a picture's text when the picture changed since it was last read. Returns whether it was.
+fn refresh_picture(
+    picture: &std::path::Path,
+    reader: &mut impl FnMut() -> Result<std::sync::Arc<notecraft_ocr::OcrsReader>, Unread>,
+) -> Result<bool, Unread> {
+    let failed = |e: notecraft_ocr::OcrError| Unread::File(e.to_string());
+    if notecraft_ocr::current_text(picture).map_err(failed)?.is_some() {
+        return Ok(false);
+    }
+    let refreshed = notecraft_ocr::refresh_companion(reader()?.as_ref(), picture).map_err(failed)?;
+    Ok(refreshed == notecraft_ocr::Refresh::Rewritten)
 }
 
 /// Where the text read from a page's ink file `name` is kept: `assets/<name>.ocr.json`, in the
@@ -747,9 +871,9 @@ pub fn ink_companion(page: &std::path::Path, name: &str) -> std::path::PathBuf {
 fn refresh_ink(
     page: &std::path::Path,
     name: &str,
-    reader: &mut impl FnMut() -> Result<std::sync::Arc<notecraft_ocr::OcrsReader>, EngineError>,
-) -> Result<bool, EngineError> {
-    let failed = |e: String| EngineError::BadParam(format!("{name}: {e}"));
+    reader: &mut impl FnMut() -> Result<std::sync::Arc<notecraft_ocr::OcrsReader>, Unread>,
+) -> Result<bool, Unread> {
+    let failed = Unread::File;
     let bytes = std::fs::read(page.join(name)).map_err(|e| failed(e.to_string()))?;
     let hash = notecraft_ocr::fingerprint(&bytes);
     let companion = ink_companion(page, name);
@@ -1285,8 +1409,8 @@ name (required): the template's name",
     },
     CommandSpec {
         id: "node.delete",
-        label: "Move a page, section or group into its notebook's recycle bin",
-        params: "path (required): the page, section or group to recycle",
+        label: "Recycle a page, section or group, or permanently delete inside a protected section",
+        params: "path (required): the page, section or group to delete\ndisposition (optional): require recycle or permanent, refusing a different outcome",
         changes_tree: true,
         run: node_delete,
     },
@@ -1411,7 +1535,7 @@ boxes (optional): x,y,width,blocks per container, separated by semicolons. The c
         id: "page.paper",
         label: "The paper a page is drawn on, the colour behind it and the colour of its lines",
         params: "path (required): the page
-paper (optional): none, narrow, college, standard, wide, grid-small, grid-medium, grid-large, grid-huge, craft-lines, craft-grid
+paper (optional): none, narrow, college, standard, wide, grid-small, grid-medium, grid-large, grid-huge, dots-small, dots-medium, dots-large, dots-triangle, craft-lines, craft-grid
 color (optional): purple, blue, teal, green, yellow, orange, red, magenta, gray, or none
 rules (optional): the colour of the rule and grid lines, one of the same colours, or none for the theme's own grey. Without paper or color, the page's own are reported, followed by the lines' colour when it has one",
         changes_tree: false,
@@ -1487,7 +1611,7 @@ blocks (optional): the justified paragraphs' positions among the page's blocks, 
     CommandSpec {
         id: "settings.date_time_formats.set",
         label: "Set how NoteCraft displays and inserts dates and times",
-        params: "date, time (both required): date codes %Y %y %m %d %e %A %a %B %b; time codes %H %I %M %p; %% for a percent sign. An empty string restores the default for that field",
+        params: "date, time (both required): date codes %Y %y %m %d %e %A %a %B %b; time codes %H %I %M %p; %- before a number's code (%-d, %-H) drops its leading zero; %% for a percent sign. An empty string restores the default for that field. between (optional): what goes between the date and the time, `, ` when empty",
         changes_tree: false,
         run: date_time_formats_set,
     },
@@ -1506,10 +1630,17 @@ blocks (optional): the justified paragraphs' positions among the page's blocks, 
         run: draw_with_touch_set,
     },
     CommandSpec {
+        id: "ink.pencil_case",
+        label: "Keep the pencil case: what is in it, whether it is out, where it stands",
+        params: "items (optional): the case's contents in order, at most 48, pen=<kind:#rrggbb:tenths[:dashed|dotted]>|shape=<id>|eraser=<id>|command=<id>; empty for none\nshown (optional): true to put the case out, false to put it away\nplace (optional): x,y,vertical|horizontal,left|right|top|bottom|none,open|folded; empty to place it afresh\nauto_fold (optional): true to fold the case after a tool is chosen in it",
+        changes_tree: false,
+        run: pencil_case_set,
+    },
+    CommandSpec {
         id: "ocr.refresh",
         label: "Read the text and boxes of the pictures and handwriting in a page",
         params: "path (required): the page, relative to the notebooks folder
-Needs the setting ocr_models: a folder with text-detection.onnx and text-recognition.onnx. A picture is read again only when its bytes changed. The page's ink is read the same way, for search; what is read is kept in assets/<ink file>.ocr.json with its boxes in page points",
+Needs the setting ocr_models: a folder with text-detection.onnx and text-recognition.onnx. A picture is read again only when its bytes changed. The page's ink is read the same way, for search; what is read is kept in assets/<ink file>.ocr.json with its boxes in page points. A picture or drawing that cannot be read does not stop the others: the rest are read and kept, and the error names each one that failed",
         changes_tree: false,
         run: ocr_refresh,
     },
@@ -1820,6 +1951,53 @@ mod tests {
         assert_eq!(session(&t).settings.get(DRAW_WITH_TOUCH_KEY).as_deref(), Some("false"), "a bad value changes nothing");
         s.run("ink.draw_with_touch", &on("true")).expect("fingers draw");
         assert_eq!(session(&t).settings.get(DRAW_WITH_TOUCH_KEY).as_deref(), Some("true"));
+    }
+
+    /// Draw > Pencil Case is kept through its command, which refuses a damaged case whole.
+    #[test]
+    fn pencil_case_command_keeps_the_case_and_refuses_bad_input() {
+        let t = TempDir::new("pencil-case-command");
+        let mut s = session(&t);
+        let items = "pen=pen:#d02121:30|eraser=stroke|command=lasso";
+        s.run("ink.pencil_case", &p(&[("items", items), ("shown", "true"), ("place", "0,175,vertical,left,folded")])).expect("kept");
+        let kept = session(&t);
+        assert_eq!(kept.settings.get(PENCIL_CASE_KEY).as_deref(), Some(items));
+        assert_eq!(kept.settings.get(PENCIL_CASE_SHOWN_KEY).as_deref(), Some("true"));
+        assert_eq!(kept.settings.get(PENCIL_CASE_PLACE_KEY).as_deref(), Some("0,175,vertical,left,folded"));
+        assert_eq!(kept.settings.get(PENCIL_CASE_AUTO_FOLD_KEY), None, "what is not given is left alone");
+        // A pen too thin is kept as the thinnest a pen may be, as the rack keeps it.
+        s.run("ink.pencil_case", &p(&[("items", "pen=pen:#d02121:1")])).expect("clamped");
+        assert_eq!(session(&t).settings.get(PENCIL_CASE_KEY).as_deref(), Some("pen=pen:#d02121:4"));
+        // Shapes go in by name, and a case holds 48 things.
+        let full: Vec<String> = (0..PENCIL_CASE_MOST_ITEMS - 1).map(|n| format!("pen=pen:#{n:06x}:30")).chain(["shape=cube".into()]).collect();
+        assert_eq!(PENCIL_CASE_MOST_ITEMS, 48);
+        s.run("ink.pencil_case", &p(&[("items", &full.join("|"))])).expect("a full case with a shape in it");
+        assert_eq!(session(&t).settings.get(PENCIL_CASE_KEY), Some(full.join("|")));
+        // A pen that draws dashes is a pen of its own beside the solid one; solid is not written.
+        let lines = "pen=pen:#d02121:30|pen=pen:#d02121:30:dashed|pen=highlighter:#ffdd33:140:dotted";
+        s.run("ink.pencil_case", &p(&[("items", &format!("{lines}|pen=pen:#202020:30:solid"))])).expect("line types");
+        assert_eq!(session(&t).settings.get(PENCIL_CASE_KEY), Some(format!("{lines}|pen=pen:#202020:30")));
+        s.run("ink.pencil_case", &p(&[("items", "pen=pen:#d02121:1")])).expect("back to one pen");
+        for bad in [
+            p(&[("items", "pen=pen:#d02121:30:wavy")]),
+            p(&[("items", "shape=blob")]),
+            p(&[("items", "shape=cube|shape=cube")]),
+            p(&[("items", "pen=pen:#d02121:30|pen=pen:#d02121:30")]),
+            p(&[("items", "pen=nonsense")]),
+            p(&[("items", "brush=pen:#d02121:30")]),
+            p(&[("items", "command=Lasso Select")]),
+            p(&[("shown", "yes")]),
+            p(&[("place", "1,2,sideways,left,open")]),
+            p(&[("items", "eraser=small"), ("auto_fold", "maybe")]),
+            p(&[]),
+        ] {
+            assert!(s.run("ink.pencil_case", &bad).is_err(), "refused: {bad:?}");
+        }
+        let full: Vec<String> = (0..=PENCIL_CASE_MOST_ITEMS).map(|n| format!("pen=pen:#{n:06x}:30")).collect();
+        assert!(s.run("ink.pencil_case", &p(&[("items", &full.join("|"))])).is_err(), "one more than fits is refused");
+        let kept = session(&t);
+        assert_eq!(kept.settings.get(PENCIL_CASE_KEY).as_deref(), Some("pen=pen:#d02121:4"), "nothing refused was kept");
+        assert_eq!(kept.settings.get(PENCIL_CASE_AUTO_FOLD_KEY), None, "a refused call keeps none of its parts");
     }
 
     #[test]
@@ -2150,6 +2328,68 @@ mod tests {
         assert!(std::path::Path::new(&page).join("assets").join("receipt.png.ocr.json").is_file(), "the OCR file is written");
         let second = text_of(s.run("ocr.refresh", &p(&[("path", &page)])).expect("second read"));
         assert_eq!(second, "0 read, 1 unchanged");
+    }
+
+    /// A file of this repository, for tests that read the real models and the real fixtures.
+    fn repo_file(path: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_does_not_stop_the_rest_of_the_page() {
+        let t = TempDir::new("engine-ocr-bad-picture");
+        let (mut s, page) = one_page(&t);
+        s.settings.set("ocr_models", &repo_file("assets/models/ocr").to_string_lossy()).expect("the models setting");
+        let receipt = std::fs::read(repo_file("crates/ocr/tests/fixtures/mvp-smoke/smoke/p-001.png")).expect("the receipt fixture");
+        // Pictures are read in name order: one that cannot be read comes before the good one, one after.
+        for (name, bytes) in [("a-broken.png", b"not a picture".as_slice()), ("receipt.png", &receipt), ("z-broken.png", b"nor is this")] {
+            s.attach_bytes(&page, name, bytes).expect("picture");
+        }
+        let ink = write_ink(&page, notecraft_ink::Tool::Highlighter);
+        let assets = std::path::Path::new(&page).join("assets");
+
+        let err = s.run("ocr.refresh", &p(&[("path", &page)])).expect_err("two pictures were not read").to_string();
+        assert!(err.contains("a-broken.png") && err.contains("z-broken.png"), "every picture that failed is named: {err}");
+        assert!(err.starts_with("2 read, 0 unchanged, 2 failed"), "and what was read is counted: {err}");
+        let text = notecraft_ocr::current_text(&assets.join("receipt.png")).expect("the receipt").expect("the good picture was read");
+        assert!(text.contains("Sourdough 6.00"), "{text}");
+        let hash = notecraft_ocr::fingerprint(&std::fs::read(&ink).expect("the ink"));
+        assert!(notecraft_ocr::saved_at(&ink_companion(std::path::Path::new(&page), "ink.svg"), &hash).is_some(), "the ink was read too");
+
+        // A repaired picture is read the next time, and what was read before is kept.
+        std::fs::write(assets.join("a-broken.png"), &receipt).expect("repair one");
+        std::fs::remove_file(assets.join("z-broken.png")).expect("remove the other");
+        assert_eq!(text_of(s.run("ocr.refresh", &p(&[("path", &page)])).expect("nothing fails now")), "1 read, 2 unchanged");
+    }
+
+    #[test]
+    fn a_drawing_whose_text_cannot_be_kept_does_not_stop_the_next_one() {
+        let t = TempDir::new("engine-ocr-bad-ink");
+        let (mut s, page) = one_page(&t);
+        let models = t.path().join("models");
+        std::fs::create_dir_all(&models).expect("the models folder");
+        s.settings.set("ocr_models", &models.to_string_lossy()).expect("the models setting");
+        show_picture(&mut s, &page, "receipt.png");
+        notecraft_ocr::refresh_companion(&Receipt, &std::path::Path::new(&page).join("assets/receipt.png")).expect("read before");
+        let ink = write_ink(&page, notecraft_ink::Tool::Highlighter);
+        std::fs::copy(&ink, ink.with_file_name("a-first.svg")).expect("a drawing before it");
+        std::fs::create_dir_all(ink_companion(std::path::Path::new(&page), "a-first.svg")).expect("a folder in the way of its text");
+        let err = s.run("ocr.refresh", &p(&[("path", &page)])).expect_err("one drawing failed").to_string();
+        assert!(err.starts_with("1 read, 1 unchanged, 1 failed: a-first.svg: "), "{err}");
+        assert!(ink_companion(std::path::Path::new(&page), "ink.svg").is_file(), "the next drawing was read");
+    }
+
+    #[test]
+    fn models_that_do_not_load_are_reported_once_and_not_as_a_bad_picture() {
+        let t = TempDir::new("engine-ocr-no-models");
+        let (mut s, page) = one_page(&t);
+        let models = t.path().join("models");
+        std::fs::create_dir_all(&models).expect("an empty models folder");
+        s.settings.set("ocr_models", &models.to_string_lossy()).expect("the models setting");
+        show_picture(&mut s, &page, "one.png");
+        s.attach_bytes(&page, "two.png", b"not really a picture").expect("picture");
+        let err = s.run("ocr.refresh", &p(&[("path", &page)])).expect_err("no models").to_string();
+        assert!(!err.contains("one.png") && !err.contains("two.png") && !err.contains("failed:"), "the pictures are not blamed: {err}");
     }
 
     /// Gives the same lines for every picture: test data in place of the models, through the

@@ -45,16 +45,24 @@ fn keyed_id() -> egui::Id {
 /// Draws the image context menu when an image has been right-clicked, or when a picture of
 /// `page` that is selected asks for its menu from the keyboard, and puts what was picked into
 /// `acts`.
-pub fn show(ui: &mut Ui, body: egui::Rect, page: &Path, acts: &mut Vec<Act>, t: &Tokens) {
+pub fn show(ui: &mut Ui, body: egui::Rect, page: &Path, blocks: &[notecraft_formats::markdown::Block], acts: &mut Vec<Act>, t: &Tokens) {
     if crate::containers::took_right_click(ui.ctx()) {
         ui.data_mut(|d| d.remove::<(egui::Pos2, String)>(id()));
         return;
     }
-    let pointer = ui.ctx().pointer_latest_pos();
+    // Keep the click position when hover ends in the same frame, as the page menu does.
+    let pointer = ui.input(|i| i.pointer.interact_pos());
     let opened_now = ui.input(|i| i.pointer.secondary_clicked());
     let rendered_images = || ui.data(|d| d.get_temp::<Vec<crate::preview::RenderedImage>>(crate::preview::rendered_images_id())).unwrap_or_default();
     if opened_now {
-        let hit_image = pointer.filter(|p| body.contains(*p)).and_then(|p| rendered_images().iter().rev().find(|img| img.rect.contains(p)).cloned());
+        let menu_is_closed = state(ui.ctx()).is_none();
+        let hit_image = pointer
+            .filter(|p| {
+                // egui can still report this popup for one frame after its state is cleared.
+                body.contains(*p)
+                    && ui.ctx().layer_id_at(*p).is_none_or(|layer| layer.order < egui::Order::Foreground || (menu_is_closed && layer.id == id()))
+            })
+            .and_then(|p| rendered_images().iter().rev().find(|img| img.rect.contains(p)).cloned());
 
         if let Some(hit) = hit_image {
             let at = pointer.unwrap_or(hit.rect.min);
@@ -90,7 +98,11 @@ pub fn show(ui: &mut Ui, body: egui::Rect, page: &Path, acts: &mut Vec<Act>, t: 
     let backgrounds = ui.data(|d| d.get_temp::<Vec<usize>>(crate::containers::background_blocks_id())).unwrap_or_default();
     let Some(menu) = floating::point_menu(ui.ctx(), id(), egui::Rect::from_pos(at), |ui| {
         floating::menu_heading(ui, crate::tl_id!("ui.this_picture"), t);
-        if floating::menu_row(ui, Some(Glyph::Icon(Icon::Picture)), crate::tl_id!("ui.save_picture_as"), t).clicked() {
+        if cfg!(target_os = "android") {
+            ui.label(crate::tl_id!("ui.android_no_file_picker"));
+        }
+        if floating::menu_row_if(ui, !cfg!(target_os = "android"), Some(Glyph::Icon(Icon::Picture)), crate::tl_id!("ui.save_picture_as"), t).clicked()
+        {
             acts.push(Act::SavePictureAs(src.clone()));
             picked = true;
         }
@@ -110,6 +122,19 @@ pub fn show(ui: &mut Ui, body: egui::Rect, page: &Path, acts: &mut Vec<Act>, t: 
                 acts.push(Act::SetPictureBackground(picture));
                 picked = true;
             }
+        }
+        if let Some(block) = picture_block
+            && matches!(blocks.get(block), Some(notecraft_formats::Block::Image { src: link, .. }) if link == &src)
+            && floating::menu_row(ui, None, crate::tl_id!("ui.crop"), t).clicked()
+        {
+            acts.push(Act::CropPicture(block, src.clone()));
+            picked = true;
+        }
+        if let Some(block) = picture_block
+            && matches!(blocks.get(block), Some(notecraft_formats::markdown::Block::Image { .. }))
+            && let Some(picture) = crate::preview::page_asset_path(page, &src)
+        {
+            picked |= crate::image_text::detect_row(ui, page, block, &picture, acts, t);
         }
         // The printed text of the picture, or of a printout's page or every page (issue #274).
         if crate::picture_text::printout_source(&src).is_some() {
@@ -254,7 +279,7 @@ mod tests {
                 egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(200.0, 150.0)),
                 "assets/sample.png",
             );
-            show(ui, body, std::path::Path::new("page"), &mut acts, &tokens);
+            show(ui, body, std::path::Path::new("page"), &[], &mut acts, &tokens);
             claimed = crate::containers::took_right_click(ui.ctx());
         });
         frame.textures_delta.clear();
@@ -292,7 +317,7 @@ mod tests {
                 egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(200.0, 150.0)),
                 "assets/sample.png",
             );
-            show(ui, body, std::path::Path::new("page"), &mut acts, &tokens);
+            show(ui, body, std::path::Path::new("page"), &[], &mut acts, &tokens);
             claimed = crate::containers::took_right_click(ui.ctx());
         });
         frame.textures_delta.clear();
@@ -312,7 +337,7 @@ mod tests {
 
         let mut h = Harness::builder().with_size(egui::vec2(800.0, 600.0)).with_accessibility_check(false).build_ui_state(
             |ui, acts: &mut Vec<Act>| {
-                show(ui, body, std::path::Path::new("page"), acts, &tokens);
+                show(ui, body, std::path::Path::new("page"), &[], acts, &tokens);
             },
             acts,
         );
@@ -344,7 +369,7 @@ mod tests {
         ] {
             let mut h = Harness::builder().with_size(egui::vec2(800.0, 600.0)).with_accessibility_check(false).build_ui_state(
                 |ui, acts: &mut Vec<Act>| {
-                    show(ui, body, std::path::Path::new("page"), acts, &tokens);
+                    show(ui, body, std::path::Path::new("page"), &[], acts, &tokens);
                 },
                 Vec::new(),
             );
@@ -379,7 +404,7 @@ mod tests {
         });
 
         let mut frame = ctx.run_ui(raw_input, |ui| {
-            show(ui, body, std::path::Path::new("page"), &mut acts, &tokens);
+            show(ui, body, std::path::Path::new("page"), &[], &mut acts, &tokens);
         });
         frame.textures_delta.clear();
 
@@ -402,7 +427,7 @@ mod tests {
         ] {
             let mut h = Harness::builder().with_size(egui::vec2(800.0, 600.0)).with_accessibility_check(false).build_ui_state(
                 |ui, acts: &mut Vec<Act>| {
-                    show(ui, body, std::path::Path::new("page"), acts, &tokens);
+                    show(ui, body, std::path::Path::new("page"), &[], acts, &tokens);
                 },
                 Vec::new(),
             );
@@ -428,7 +453,7 @@ mod tests {
         let body = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let mut h = Harness::builder().with_size(egui::vec2(800.0, 600.0)).with_accessibility_check(false).build_ui_state(
             |ui, acts: &mut Vec<Act>| {
-                show(ui, body, std::path::Path::new("page"), acts, &tokens);
+                show(ui, body, std::path::Path::new("page"), &[], acts, &tokens);
             },
             Vec::new(),
         );

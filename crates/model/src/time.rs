@@ -32,6 +32,13 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 const WEEKDAYS: [&str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"];
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const PT_BR_WEEKDAYS: [&str; 7] = ["quinta-feira", "sexta-feira", "sábado", "domingo", "segunda-feira", "terça-feira", "quarta-feira"];
+const PT_BR_MONTHS: [&str; 12] =
+    ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"];
+
+fn portuguese_brazilian(locale: &str) -> bool {
+    locale.eq_ignore_ascii_case("pt-br") || locale.eq_ignore_ascii_case("pt_br") || locale.eq_ignore_ascii_case("pt")
+}
 
 /// How far the user's clock is ahead of UTC, in seconds. Timestamps are kept in UTC; this is
 /// only for showing them (issue #133). Zero until the app sets it, so tests and the command
@@ -66,8 +73,18 @@ pub fn long_from_iso(iso: &str) -> Option<String> {
     long_from_iso_at(iso, local_offset())
 }
 
+/// [`long_from_iso`] using the requested display language.
+pub fn long_from_iso_for(iso: &str, locale: &str) -> Option<String> {
+    long_from_iso_at_for(iso, local_offset(), locale)
+}
+
 /// [`long_from_iso`] for a clock `offset` seconds ahead of UTC.
 pub fn long_from_iso_at(iso: &str, offset: i32) -> Option<String> {
+    long_from_iso_at_for(iso, offset, "en")
+}
+
+/// [`long_from_iso_at`] using the requested display language.
+pub fn long_from_iso_at_for(iso: &str, offset: i32, locale: &str) -> Option<String> {
     let utc = iso.trim_end().ends_with('Z');
     let (date, time) = iso.split_once('T')?;
     let mut parts = date.split('-');
@@ -92,9 +109,11 @@ pub fn long_from_iso_at(iso: &str, offset: i32) -> Option<String> {
     let (y, m, d) = civil_from_days(days);
     let rem = at.rem_euclid(86_400);
     // 1970-01-01 was a Thursday, so the weekday follows from the day count.
-    let weekday = WEEKDAYS.get(days.rem_euclid(7) as usize)?;
-    let month = MONTHS.get((m - 1) as usize)?;
-    Some(format!("{weekday}, {d} {month} {y}, {:02}:{:02}", rem / 3_600, rem % 3_600 / 60))
+    let (weekdays, months) = if portuguese_brazilian(locale) { (&PT_BR_WEEKDAYS, &PT_BR_MONTHS) } else { (&WEEKDAYS, &MONTHS) };
+    let weekday = weekdays.get(days.rem_euclid(7) as usize)?;
+    let month = months.get((m - 1) as usize)?;
+    let date = if portuguese_brazilian(locale) { format!("{weekday}, {d} de {month} de {y}") } else { format!("{weekday}, {d} {month} {y}") };
+    Some(format!("{date}, {:02}:{:02}", rem / 3_600, rem % 3_600 / 60))
 }
 
 /// Seconds since 1970 for a timestamp NoteCraft writes ("2026-11-14T10:00:00Z", seconds
@@ -140,7 +159,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// as the stamp it is.
 pub fn is_long_date(text: &str) -> bool {
     let text = text.trim();
-    WEEKDAYS.iter().any(|w| text.starts_with(w) && text[w.len()..].starts_with(", "))
+    WEEKDAYS.iter().chain(PT_BR_WEEKDAYS.iter()).any(|w| text.starts_with(w) && text[w.len()..].starts_with(", "))
 }
 
 /// The date and time a page's stamp shows below its title (issue #541): either may be left off.
@@ -168,7 +187,7 @@ pub fn parse_stamp(text: &str) -> Option<Stamp> {
     if let Some(time) = clock(text) {
         return Some(Stamp { date: None, time: Some(time) });
     }
-    let weekday = WEEKDAYS.iter().find(|w| text.starts_with(**w) && text[w.len()..].starts_with(", "))?;
+    let weekday = WEEKDAYS.iter().chain(PT_BR_WEEKDAYS.iter()).find(|w| text.starts_with(**w) && text[w.len()..].starts_with(", "))?;
     let rest = &text[weekday.len() + 2..];
     let (date, time) = match rest.rsplit_once(", ") {
         Some((date, time)) if clock(time).is_some() => (date, clock(time)),
@@ -177,12 +196,14 @@ pub fn parse_stamp(text: &str) -> Option<Stamp> {
     let mut words = date.split_whitespace();
     let d: u32 = words.next()?.parse().ok()?;
     let month = words.next()?;
-    let y: i64 = words.next()?.parse().ok()?;
+    let month = if month == "de" { words.next()? } else { month };
+    let year = words.next()?;
+    let y: i64 = if year == "de" { words.next()?.parse().ok()? } else { year.parse().ok()? };
     // Years a calendar can be written for, and the date dialog offers.
     if words.next().is_some() || !(1..=9999).contains(&y) {
         return None;
     }
-    let m = u32::try_from(MONTHS.iter().position(|n| *n == month)? + 1).ok()?;
+    let m = u32::try_from(MONTHS.iter().chain(PT_BR_MONTHS.iter()).position(|n| *n == month)? % 12 + 1).ok()?;
     if !(1..=31).contains(&d) || civil_from_days(days_from_civil(y, m, d)) != (y, m, d) {
         return None;
     }
@@ -192,11 +213,17 @@ pub fn parse_stamp(text: &str) -> Option<Stamp> {
 /// Writes a page's stamp in the form [`parse_stamp`] reads: the weekday worked out from the date.
 /// Empty when both are left off.
 pub fn format_stamp(stamp: Stamp) -> String {
+    format_stamp_for(stamp, "en")
+}
+
+/// Writes a page stamp using the requested display language.
+pub fn format_stamp_for(stamp: Stamp, locale: &str) -> String {
     let date = stamp.date.filter(|(y, m, d)| (1..=9999).contains(y) && (1..=12).contains(m) && (1..=31).contains(d)).and_then(|(y, m, d)| {
         let days = days_from_civil(y, m, d);
-        let weekday = WEEKDAYS.get(days.rem_euclid(7) as usize)?;
-        let month = MONTHS.get(m.checked_sub(1)? as usize)?;
-        Some(format!("{weekday}, {d} {month} {y}"))
+        let (weekdays, months) = if portuguese_brazilian(locale) { (&PT_BR_WEEKDAYS, &PT_BR_MONTHS) } else { (&WEEKDAYS, &MONTHS) };
+        let weekday = weekdays.get(days.rem_euclid(7) as usize)?;
+        let month = months.get(m.checked_sub(1)? as usize)?;
+        if portuguese_brazilian(locale) { Some(format!("{weekday}, {d} de {month} de {y}")) } else { Some(format!("{weekday}, {d} {month} {y}")) }
     });
     let time = stamp.time.map(|(h, m)| format!("{h:02}:{m:02}"));
     match (date, time) {
@@ -245,6 +272,14 @@ mod tests {
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2026, 2), 28);
         assert_eq!(days_in_month(2026, 12), 31);
+    }
+
+    #[test]
+    fn brazilian_portuguese_dates_use_the_local_long_format() {
+        let iso = "2026-12-11T10:00:00Z";
+        assert_eq!(long_from_iso_for(iso, "pt-BR").as_deref(), Some("sexta-feira, 11 de dezembro de 2026, 10:00"));
+        let stamp = parse_stamp("sexta-feira, 11 de dezembro de 2026, 10:00").expect("PT-BR stamp");
+        assert_eq!(format_stamp_for(stamp, "pt-BR"), "sexta-feira, 11 de dezembro de 2026, 10:00");
     }
 
     #[test]
@@ -328,6 +363,9 @@ mod tests {
 pub struct StampFormats {
     pub date: String,
     pub time: String,
+    /// What goes between the date and the time when a stamp has both (issue #1047): a single
+    /// space, a dash, nothing but what the person typed. Empty is the built-in `, `.
+    pub between: String,
 }
 
 /// A stable date and time for live format previews.
@@ -338,17 +376,29 @@ impl StampFormats {
     pub fn is_valid(&self) -> bool {
         FORMAT_EXAMPLE.date.is_some_and(|date| format_date_pattern(&self.date, date).is_some())
             && FORMAT_EXAMPLE.time.is_some_and(|time| format_time_pattern(&self.time, time).is_some())
+            && self.between.len() <= 96
+            && !self.between.chars().any(char::is_control)
     }
 
     /// Formats a stamp in the current preferences. Empty or invalid patterns use the default.
     pub fn display(&self, stamp: Stamp) -> String {
+        self.display_for(stamp, "en")
+    }
+
+    /// Formats a stamp using the requested display language.
+    pub fn display_for(&self, stamp: Stamp, locale: &str) -> String {
         let date = stamp.date.map(|date| {
-            format_date_pattern(&self.date, date).filter(|s| !s.is_empty()).unwrap_or_else(|| format_stamp(Stamp { date: Some(date), time: None }))
+            format_date_pattern_for(&self.date, date, locale)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format_stamp_for(Stamp { date: Some(date), time: None }, locale))
         });
         let time =
             stamp.time.map(|(h, m)| format_time_pattern(&self.time, (h, m)).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{h:02}:{m:02}")));
         match (date, time) {
-            (Some(date), Some(time)) => format!("{date}, {time}"),
+            (Some(date), Some(time)) => {
+                let between = if self.between.is_empty() { ", " } else { self.between.as_str() };
+                format!("{date}{between}{time}")
+            }
             (Some(date), None) => date,
             (None, Some(time)) => time,
             (None, None) => String::new(),
@@ -356,7 +406,9 @@ impl StampFormats {
     }
 }
 
-fn format_pattern(pattern: &str, specifier: impl Fn(char) -> Option<String>) -> Option<String> {
+/// Fills in a pattern's directives. `%-` before a number's letter (`%-d`, `%-H`) drops its
+/// leading zero (issue #1047): `specifier` is told so with its second argument.
+fn format_pattern(pattern: &str, specifier: impl Fn(char, bool) -> Option<String>) -> Option<String> {
     if pattern.is_empty() {
         return Some(String::new());
     }
@@ -373,8 +425,11 @@ fn format_pattern(pattern: &str, specifier: impl Fn(char) -> Option<String>) -> 
             let code = pattern.next()?;
             if code == '%' {
                 result.push('%');
+            } else if code == '-' {
+                result.push_str(&specifier(pattern.next()?, true)?);
+                has_value = true;
             } else {
-                result.push_str(&specifier(code)?);
+                result.push_str(&specifier(code, false)?);
                 has_value = true;
             }
         }
@@ -382,8 +437,14 @@ fn format_pattern(pattern: &str, specifier: impl Fn(char) -> Option<String>) -> 
     has_value.then_some(result)
 }
 
-/// A date pattern uses these strftime directives: %Y %y %m %d %e %A %a %B %b and %%.
+/// A date pattern uses these strftime directives: %Y %y %m %d %e %A %a %B %b and %%, and
+/// %-y %-m %-d for the numbers without a leading zero.
 pub fn format_date_pattern(pattern: &str, (y, m, d): (i64, u32, u32)) -> Option<String> {
+    format_date_pattern_for(pattern, (y, m, d), "en")
+}
+
+/// Formats a date pattern using the requested display language.
+pub fn format_date_pattern_for(pattern: &str, (y, m, d): (i64, u32, u32), locale: &str) -> Option<String> {
     if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
@@ -391,10 +452,17 @@ pub fn format_date_pattern(pattern: &str, (y, m, d): (i64, u32, u32)) -> Option<
     if civil_from_days(day) != (y, m, d) {
         return None;
     }
-    let weekday = WEEKDAYS.get(day.rem_euclid(7) as usize)?;
-    let month = MONTHS.get(usize::try_from(m.checked_sub(1)?).ok()?)?;
-    format_pattern(pattern, |code| {
+    let (weekdays, months) = if portuguese_brazilian(locale) { (&PT_BR_WEEKDAYS, &PT_BR_MONTHS) } else { (&WEEKDAYS, &MONTHS) };
+    let weekday = weekdays.get(day.rem_euclid(7) as usize)?;
+    let month = months.get(usize::try_from(m.checked_sub(1)?).ok()?)?;
+    format_pattern(pattern, |code, bare| {
         Some(match code {
+            'y' | 'm' | 'd' | 'e' if bare => match code {
+                'y' => y.rem_euclid(100).to_string(),
+                'm' => m.to_string(),
+                _ => d.to_string(),
+            },
+            _ if bare => return None,
             'Y' => format!("{y:04}"),
             'y' => format!("{:02}", y.rem_euclid(100)),
             'm' => format!("{m:02}"),
@@ -409,13 +477,19 @@ pub fn format_date_pattern(pattern: &str, (y, m, d): (i64, u32, u32)) -> Option<
     })
 }
 
-/// A clock pattern uses these strftime directives: %H %I %M %p and %%.
+/// A clock pattern uses these strftime directives: %H %I %M %p and %%, and %-H %-I %-M for
+/// the numbers without a leading zero.
 pub fn format_time_pattern(pattern: &str, (h, m): (u32, u32)) -> Option<String> {
     if h > 23 || m > 59 {
         return None;
     }
-    format_pattern(pattern, |code| {
+    let twelve = if h % 12 == 0 { 12 } else { h % 12 };
+    format_pattern(pattern, |code, bare| {
         Some(match code {
+            'H' if bare => h.to_string(),
+            'I' if bare => twelve.to_string(),
+            'M' if bare => m.to_string(),
+            _ if bare => return None,
             'H' => format!("{h:02}"),
             'I' => format!("{:02}", if h % 12 == 0 { 12 } else { h % 12 }),
             'M' => format!("{m:02}"),
@@ -429,7 +503,7 @@ pub fn format_time_pattern(pattern: &str, (h, m): (u32, u32)) -> Option<String> 
 #[test]
 fn custom_stamp_patterns_support_literals_and_reject_invalid_directives() {
     let stamp = FORMAT_EXAMPLE;
-    let custom = StampFormats { date: "%d/%m/%y".into(), time: "%I.%M %p %%".into() };
+    let custom = StampFormats { date: "%d/%m/%y".into(), time: "%I.%M %p %%".into(), ..Default::default() };
     assert_eq!(custom.display(stamp), "03/02/01, 05.08 PM %");
     let date = (2001, 2, 3);
     assert_eq!(format_date_pattern("%a %e %b %Y", date).as_deref(), Some("Sat  3 Feb 2001"));
@@ -438,4 +512,19 @@ fn custom_stamp_patterns_support_literals_and_reject_invalid_directives() {
     }
     assert_eq!(format_time_pattern("%d", (17, 8)), None);
     assert_eq!(StampFormats::default().display(stamp), format_stamp(stamp));
+}
+
+#[cfg(test)]
+#[test]
+fn numbers_can_drop_their_leading_zero_and_the_separator_is_the_persons() {
+    // Issue #1047: a Finnish stamp, 3.2.2001 9.08, with nothing but a space between.
+    let finnish = StampFormats { date: "%-d.%-m.%Y".into(), time: "%-H.%M".into(), between: " ".into() };
+    assert_eq!(finnish.display(Stamp { date: Some((2001, 2, 3)), time: Some((9, 8)) }), "3.2.2001 9.08");
+    assert_eq!(format_time_pattern("%-I:%-M %p", (0, 5)).as_deref(), Some("12:5 AM"));
+    assert_eq!(format_date_pattern("%-y/%-e", (2009, 1, 7)).as_deref(), Some("9/7"));
+    assert_eq!(format_date_pattern("%-A", (2001, 2, 3)), None, "only a number has a zero to drop");
+    assert_eq!(format_date_pattern("%-", (2001, 2, 3)), None);
+    let dash = StampFormats { between: " - ".into(), ..Default::default() };
+    assert!(dash.display(FORMAT_EXAMPLE).ends_with(" - 17:08"), "{}", dash.display(FORMAT_EXAMPLE));
+    assert_eq!(StampFormats::default().display(FORMAT_EXAMPLE), format_stamp(FORMAT_EXAMPLE), "empty is the comma it always was");
 }

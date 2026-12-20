@@ -15,7 +15,7 @@
 
 use crate::theme::Tokens;
 use egui::{Sense, Ui, vec2};
-use notecraft_ink::{Dab, Drawing, Rgb, Stroke, Tool, pick, shape, svg};
+use notecraft_ink::{Dab, Drawing, LineType, Rgb, Stroke, Tool, pick, shape, svg};
 use std::path::{Path, PathBuf};
 
 /// What the pen is set to do, as the Draw tab has it.
@@ -35,6 +35,15 @@ pub struct Pen {
     pub eraser: Eraser,
     /// A scratch-out gesture rubs out the ink under it (issue #569).
     pub scratch_out: bool,
+    /// Whole, dashed or dotted.
+    pub line: LineType,
+}
+
+impl Pen {
+    /// A new stroke drawn with this pen, before its first reading.
+    pub fn stroke(&self) -> Stroke {
+        Stroke { line: self.line, ..Stroke::with_gain(self.tool, self.colour, self.width, self.gain) }
+    }
 }
 
 impl Default for Pen {
@@ -48,6 +57,7 @@ impl Default for Pen {
             auto_shapes: false,
             eraser: Eraser::Stroke,
             scratch_out: false,
+            line: LineType::Solid,
         }
     }
 }
@@ -170,6 +180,14 @@ pub struct Pad {
     loop_now: Vec<(f32, f32)>,
     /// Where a shape's drag began, which is one of the two corners it is drawn between.
     shape_from: Option<(f32, f32)>,
+    /// Distance between the drag endpoints in page points, independent of the generated dabs.
+    shape_spread: f32,
+    /// The lines of a shape being dragged out after its first, which is `drawing_now`: axes and
+    /// a solid's edges and dashes. Laid down with it, as one group.
+    shape_rest: Vec<Stroke>,
+    /// The groups the page's boxes are in, set by the window before drawing, so a shape of
+    /// several lines is given a group no box is in.
+    pub(crate) box_groups: Vec<u32>,
     /// Where the pointer was when a move or a stretch began, and the box as it was then.
     grabbed: Option<(egui::Pos2, (f32, f32, f32, f32), Grab)>,
     /// How far held ink was moved by hand in the ordinary pointer since the window last asked,
@@ -256,6 +274,9 @@ impl Pad {
             held: Vec::new(),
             loop_now: Vec::new(),
             shape_from: None,
+            shape_spread: 0.0,
+            shape_rest: Vec::new(),
+            box_groups: Vec::new(),
             grabbed: None,
             shift: (0.0, 0.0),
             minimum_box_shift: None,
@@ -438,6 +459,22 @@ impl Pad {
     pub fn holding(&self) -> usize {
         self.held.len()
     }
+    /// A gap between strokes still belongs to the page underneath.
+    pub(crate) fn context_target(&self, ui: &Ui, visible: egui::Rect, origin: egui::Pos2, zoom: f32) -> Option<egui::Rect> {
+        let bounds = held_box(self, origin, zoom)?;
+        if ui.input(|i| i.pointer.secondary_clicked()) {
+            let at = ui.ctx().pointer_latest_pos()?;
+            if !visible.contains(at) || !ui.clip_rect().contains(at) || ui.ctx().layer_id_at(at) != Some(ui.layer_id()) {
+                return None;
+            }
+            let p = (at - origin) / zoom;
+            let stroke = pick::at(&self.drawing, p.x, p.y, 4.0 / zoom)?;
+            if !self.held.contains(&stroke) {
+                return None;
+            }
+        }
+        Some(bounds)
+    }
 
     /// Whether held ink is being moved or stretched by hand right now.
     pub fn grabbing(&self) -> bool {
@@ -474,6 +511,23 @@ impl Pad {
             self.undo_steps.remove(0);
         }
         true
+    }
+
+    /// Lays down the stroke just drawn and the rest of its shape's lines, if it was a shape of
+    /// several. Those go in a new group no stroke or box is in, so the shape is picked up and
+    /// moved as one thing; all of them together are one step for undo.
+    fn lay_down(&mut self, first: Stroke) -> bool {
+        let rest = std::mem::take(&mut self.shape_rest);
+        if rest.is_empty() {
+            return self.drawing.add(first);
+        }
+        let group = notecraft_model::group::fresh(&self.box_groups, &self.stroke_groups());
+        let mut changed = false;
+        for mut stroke in std::iter::once(first).chain(rest) {
+            stroke.group = group;
+            changed |= self.drawing.add(stroke);
+        }
+        changed
     }
 
     /// Keeps a stroke the hand drew and then the shape it was read as, as two steps (issue
@@ -596,6 +650,35 @@ impl Pad {
         true
     }
 
+    /// Picks up every stroke on the page: what Ink to Text reads when nothing was picked up, as
+    /// OneNote converts the whole page then (issue #902).
+    pub fn hold_all(&mut self) {
+        let all: Vec<usize> = (0..self.drawing.strokes.len()).collect();
+        self.hold_also(&all);
+    }
+
+    /// Redraws clean each held stroke that is plainly a line, rectangle, ellipse or triangle, as
+    /// Automatic Shapes does for a stroke as it is drawn (issue #902), and says how many. One
+    /// step for undo; the strokes stay held.
+    pub fn shape_held(&mut self) -> usize {
+        let mut made = 0;
+        for &i in &self.held {
+            let Some(stroke) = self.drawing.strokes.get_mut(i) else { continue };
+            if let Some(shape) = notecraft_ink::recognise::recognise(stroke) {
+                let mut clean = notecraft_ink::recognise::redraw(stroke, shape);
+                clean.group = stroke.group;
+                *stroke = clean;
+                made += 1;
+            }
+        }
+        if made > 0 {
+            self.dirty = true;
+            self.touched = true;
+            self.settle();
+        }
+        made
+    }
+
     /// The strokes being held, for Ink to Text to read (issue #271).
     pub fn held_strokes(&self) -> Vec<Stroke> {
         self.held.iter().filter_map(|&i| self.drawing.strokes.get(i).cloned()).collect()
@@ -612,17 +695,41 @@ impl Pad {
         self.delete_held()
     }
 
-    /// Gives the held ink a pen's kind, colour and thickness (issue #664) and says whether any
-    /// changed. It stays held, and the change is one step for undo.
-    pub fn restyle_held(&mut self, tool: Tool, colour: Rgb, width: f32) -> bool {
+    /// Gives the held ink a pen's kind, colour, thickness (issue #664) and line type, and says
+    /// whether any changed. It stays held, and the change is one step for undo.
+    pub fn restyle_held(&mut self, tool: Tool, colour: Rgb, width: f32, line: LineType) -> bool {
         let mut changed = false;
         let width = Stroke::new(tool, colour, width).width;
         for &i in &self.held {
             if let Some(stroke) = self.drawing.strokes.get_mut(i)
-                && (stroke.tool != tool || stroke.colour != colour || (stroke.width - width).abs() > f32::EPSILON)
+                && (stroke.tool != tool || stroke.colour != colour || (stroke.width - width).abs() > f32::EPSILON || stroke.line != line)
             {
-                (stroke.tool, stroke.colour, stroke.width) = (tool, colour, width);
+                (stroke.tool, stroke.colour, stroke.width, stroke.line) = (tool, colour, width, line);
                 changed = true;
+            }
+        }
+        self.dirty |= changed;
+        self.touched |= changed;
+        if changed {
+            self.settle();
+        }
+        changed
+    }
+
+    /// Gives the held ink one colour, or one thickness in points, keeping each stroke's own kind
+    /// of pen (issue #968): what the Pen Properties beside held ink does. Says whether any stroke
+    /// changed; the ink stays held, and the change is one step for undo.
+    pub fn restyle_held_keeping_pens(&mut self, colour: Option<Rgb>, width: Option<f32>) -> bool {
+        let mut changed = false;
+        for &i in &self.held {
+            if let Some(stroke) = self.drawing.strokes.get_mut(i) {
+                let colour = colour.unwrap_or(stroke.colour);
+                // The pen's own limits on thickness, as a new stroke of that pen would have.
+                let width = width.map_or(stroke.width, |w| Stroke::new(stroke.tool, colour, w).width);
+                if stroke.colour != colour || (stroke.width - width).abs() > f32::EPSILON {
+                    (stroke.colour, stroke.width) = (colour, width);
+                    changed = true;
+                }
             }
         }
         self.dirty |= changed;
@@ -799,17 +906,35 @@ fn on_page_layer(ctx: &egui::Context, p: egui::Pos2) -> bool {
     ctx.layer_id_at(p).is_none_or(|layer| layer.order < egui::Order::Foreground)
 }
 
-/// The Delete button shown beside held ink (issue #715), so a finger, a pen or a mouse can throw
-/// the selection away without a keyboard. It sits just under the held box, or above it when the
-/// box reaches the bottom of the view, on a layer over the page so a press on it reaches it and
-/// not the words, the ink or the lasso underneath. Gives whether it was clicked and where it is.
-fn held_delete_button(ui: &Ui, held_box: egui::Rect, body: egui::Rect, t: &Tokens) -> (bool, egui::Rect) {
+/// What was done from the bar beside held ink.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeldAct {
+    Delete,
+    /// Pen Properties: a colour for all of it (issue #968).
+    Colour(Rgb),
+    /// Pen Properties: a thickness for all of it, in tenths of a point (issue #968).
+    Thickness(u16),
+}
+
+/// The bar shown beside held ink: Delete (issue #715), so a finger, a pen or a mouse can throw
+/// the selection away without a keyboard, and Pen Properties (issue #968), OneNote's menu of a
+/// thickness and a colour for the ink picked up. It sits just under the held box, or above it
+/// when the box reaches the bottom of the view, on a layer over the page so a press on it
+/// reaches it and not the words, the ink or the lasso underneath. Gives what was done and the
+/// room the bar and its open menu take.
+fn held_bar(ui: &Ui, held_box: egui::Rect, body: egui::Rect, held: (Rgb, f32), t: &Tokens) -> (Option<HeldAct>, egui::Rect) {
+    if crate::pagemenu::is_open(ui.ctx()) {
+        return (None, egui::Rect::NOTHING);
+    }
     const GAP: f32 = 6.0;
     const HEIGHT: f32 = 30.0;
     let view = body.intersect(ui.clip_rect());
     let below = held_box.max.y + GAP + HEIGHT <= view.max.y;
     let (pivot, y) = if below { (egui::Align2::LEFT_TOP, held_box.max.y + GAP) } else { (egui::Align2::LEFT_BOTTOM, held_box.min.y - GAP) };
-    let x = held_box.min.x.clamp(view.min.x, (view.max.x - 120.0).max(view.min.x));
+    let x = held_box.min.x.clamp(view.min.x, (view.max.x - 240.0).max(view.min.x));
+    let open_id = egui::Id::new("ink-held-properties-open");
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let mut act = None;
     let shown = egui::Area::new(egui::Id::new("ink-held-delete")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(egui::pos2(x, y)).show(
         ui.ctx(),
         |ui| {
@@ -819,12 +944,91 @@ fn held_delete_button(ui: &Ui, held_box: egui::Rect, body: egui::Rect, t: &Token
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::same(2))
                 .show(ui, |ui| {
-                    ui.add(egui::Button::new(crate::tl_id!("ui.delete_ink")).min_size(vec2(0.0, HEIGHT - 4.0)))
-                        .on_hover_text(crate::tl_id!("ui.delete_ink_tip"))
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(crate::tl_id!("ui.delete_ink")).min_size(vec2(0.0, HEIGHT - 4.0)))
+                            .on_hover_text(crate::tl_id!("ui.delete_ink_tip"))
+                            .clicked()
+                        {
+                            act = Some(HeldAct::Delete);
+                        }
+                        let resp = ui
+                            .add(egui::Button::new(crate::tl_id!("ui.pen_properties")).selected(open).min_size(vec2(0.0, HEIGHT - 4.0)))
+                            .on_hover_text(crate::tl_id!("ui.pen_properties_tip"));
+                        if resp.clicked() {
+                            open = !open;
+                        }
+                    })
                 })
         },
     );
-    (shown.inner.inner.clicked(), shown.response.rect)
+    let mut room = shown.response.rect;
+    if open {
+        let (colour_now, width_now) = held;
+        let at = if below { shown.response.rect.left_bottom() + vec2(0.0, 2.0) } else { shown.response.rect.left_top() - vec2(0.0, 2.0) };
+        let pivot = if below { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_BOTTOM };
+        let menu =
+            egui::Area::new(egui::Id::new("ink-held-properties")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(at).constrain(true).show(
+                ui.ctx(),
+                |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(egui::RichText::new(crate::tl_id!("ui.thickness")).size(11.5).color(t.muted));
+                        ui.horizontal(|ui| {
+                            for tenths in notecraft_ink::rack::THICKNESSES {
+                                let here = (f32::from(tenths) / 10.0 - width_now).abs() < 0.05;
+                                let (dot, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                                let painter = ui.painter_at(dot);
+                                if here {
+                                    painter.circle_stroke(dot.center(), 10.0, egui::Stroke::new(1.3, t.accent));
+                                } else if resp.hovered() {
+                                    painter.circle_filled(dot.center(), 10.0, t.row_hover);
+                                }
+                                painter.circle_filled(dot.center(), (f32::from(tenths) / 10.0 / 2.0).clamp(1.0, 7.0), t.text);
+                                let name = crate::i18n::format_message_id("ui.size_pt", &[("size", &format!("{:.1}", f32::from(tenths) / 10.0))]);
+                                let tip = name.clone();
+                                resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, here, name.clone()));
+                                if resp.on_hover_text(tip).clicked() {
+                                    act = Some(HeldAct::Thickness(tenths));
+                                }
+                            }
+                        });
+                        ui.add_space(2.0);
+                        for row in notecraft_ink::rack::PALETTE {
+                            ui.horizontal(|ui| {
+                                for colour in row {
+                                    let here = colour == colour_now;
+                                    let (cell, resp) = ui.allocate_exact_size(vec2(26.0, 20.0), Sense::click());
+                                    let painter = ui.painter_at(cell);
+                                    painter.rect_filled(cell.shrink(2.0), 3.0, egui::Color32::from_rgb(colour.0, colour.1, colour.2));
+                                    let edge = if here { t.accent } else { crate::theme::mix(t.panel, t.text, 0.25) };
+                                    painter.rect_stroke(
+                                        cell.shrink(2.0),
+                                        3.0,
+                                        egui::Stroke::new(if here { 2.0 } else { 0.8 }, edge),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                    let name = crate::i18n::format_message_id(
+                                        "ui.colour_hex",
+                                        &[("colour", crate::tl!(crate::ribbon::swatch_name(colour))), ("hex", &colour.hex())],
+                                    );
+                                    let tip = name.clone();
+                                    resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, here, name.clone()));
+                                    if resp.on_hover_text(tip).clicked() {
+                                        act = Some(HeldAct::Colour(colour));
+                                    }
+                                }
+                            });
+                        }
+                    })
+                },
+            );
+        room = room.union(menu.response.rect);
+    }
+    if act == Some(HeldAct::Delete) {
+        open = false;
+    }
+    ui.data_mut(|d| d.insert_temp(open_id, open));
+    (act, room)
 }
 
 /// Held ink in the ordinary pointer (a selection box picked it up): a drag inside its box moves
@@ -840,10 +1044,15 @@ fn held_in_write(ui: &mut Ui, body: egui::Rect, origin: egui::Pos2, pad: &mut Pa
     // The Delete beside the box counts as part of it: a press there must not let go of the ink
     // before the click lands (issue #715). Not while the ink is being moved or stretched.
     if pad.grabbed.is_none() {
-        let (clicked, button) = held_delete_button(ui, held_box, body, t);
-        ui.data_mut(|d| d.insert_temp(held_area_id(), area.union(button)));
-        if clicked {
-            return pad.delete_held();
+        // What the held ink is drawn in now, for the menu to mark: the first stroke's.
+        let first = pad.held.first().and_then(|i| pad.drawing.strokes.get(*i)).map_or((Rgb(0, 0, 0), 0.0), |s| (s.colour, s.width));
+        let (act, bar) = held_bar(ui, held_box, body, first, t);
+        ui.data_mut(|d| d.insert_temp(held_area_id(), area.union(bar)));
+        match act {
+            Some(HeldAct::Delete) => return pad.delete_held(),
+            Some(HeldAct::Colour(colour)) => return pad.restyle_held_keeping_pens(Some(colour), None),
+            Some(HeldAct::Thickness(tenths)) => return pad.restyle_held_keeping_pens(None, Some(f32::from(tenths) / 10.0)),
+            None => {}
         }
     } else {
         ui.data_mut(|d| d.insert_temp(held_area_id(), area));
@@ -936,6 +1145,9 @@ fn finish_held_drag(pad: &mut Pad) -> bool {
 
 /// How near a corner of the box the pointer has to be to take hold of it.
 const HANDLE: f32 = 9.0;
+/// A Shapes-tool drag smaller than this, in page points, is a click: it picks up the ink under it
+/// rather than laying down a shape too small to see (issue #867).
+const SHAPE_CLICK: f32 = 3.0;
 
 /// Draws a page's ink over the page, and takes what the pen does to it. `body` is the
 /// rectangle the page's words were drawn in; the ink is kept in that rectangle's own
@@ -963,6 +1175,7 @@ pub fn show(
     // page belongs to the replay until it is closed, so nothing is drawn or picked up.
     if let Some(mut replay) = ui.ctx().data(|d| d.get_temp::<crate::replay::Replay>(replay_id())) {
         pad.drawing_now = None;
+        pad.shape_rest.clear();
         pad.let_go();
         let dt = ui.input(|i| i.stable_dt).min(0.1);
         replay.tick(&pad.drawing, dt);
@@ -1028,12 +1241,14 @@ pub fn show(
         }
     }
     pad.outlines.let_go(frame, pad.drawing.strokes.len());
-    // The stroke being drawn changes every frame: built afresh.
-    if let Some(stroke) = &pad.drawing_now
-        && let Some(mut shape) = scaled_shape(stroke, zoom, dark_page, feather)
-    {
-        shape.translate(at);
-        painter.add(shape);
+    // The stroke being drawn changes every frame: built afresh, with the rest of a shape's lines.
+    if let Some(stroke) = &pad.drawing_now {
+        for stroke in std::iter::once(stroke).chain(&pad.shape_rest) {
+            if let Some(mut shape) = scaled_shape(stroke, zoom, dark_page, feather) {
+                shape.translate(at);
+                painter.add(shape);
+            }
+        }
     }
 
     // A pen or a rubber in the hand means the ink is not being held any more.
@@ -1082,7 +1297,7 @@ pub fn show(
         // The tool was put down mid-stroke; keep what was drawn rather than losing it.
         let mut changed = false;
         if let Some(stroke) = pad.drawing_now.take() {
-            changed = pad.drawing.add(stroke);
+            changed = pad.lay_down(stroke);
         }
         // Ink a selection box picked up can be moved, stretched and deleted in the ordinary
         // pointer too.
@@ -1162,7 +1377,7 @@ pub fn show(
         }
         Pointer::Draw => {
             if down && pad.drawing_now.is_none() {
-                pad.drawing_now = Some(Stroke::with_gain(pen.tool, pen.colour, pen.width, pen.gain));
+                pad.drawing_now = Some(pen.stroke());
                 // Begun just outside one of the ruler's edges: the stroke is laid along it.
                 let edge = match (ruler(ui.ctx()), at) {
                     (Some(RulerState::Placed(r)), Some((x, y))) => r.edge_near(x, y, notecraft_ink::ruler::REACH / zoom.max(0.25)),
@@ -1234,18 +1449,47 @@ pub fn show(
             if down {
                 if let Some((x, y)) = at {
                     let from = *pad.shape_from.get_or_insert((x, y));
-                    let dabs = notecraft_ink::shapes::trace(shape, from, (x, y), 0.6);
-                    let mut stroke = Stroke::with_gain(pen.tool, pen.colour, pen.width, pen.gain);
-                    for dab in dabs {
-                        stroke.add(dab);
-                    }
-                    pad.drawing_now = Some(stroke);
+                    pad.shape_spread = (x - from.0).abs().max((y - from.1).abs());
+                    let mut lines = notecraft_ink::shapes::strokes(shape, from, (x, y), 0.6).into_iter().map(|line| {
+                        let mut stroke = pen.stroke();
+                        // An edge a solid hides is always dashed, whatever the pen draws.
+                        if line.hidden {
+                            stroke.line = LineType::Dashed;
+                        }
+                        // An axis has its own colour: x red, y green, z blue.
+                        if let Some(colour) = line.colour {
+                            stroke.colour = colour;
+                        }
+                        for dab in line.dabs {
+                            stroke.add(dab);
+                        }
+                        stroke
+                    });
+                    // A drag too short for any line still holds the place of a shape, so the
+                    // click that ends it can pick up the ink under it.
+                    pad.drawing_now = Some(lines.next().unwrap_or_else(|| pen.stroke()));
+                    pad.shape_rest = lines.collect();
                     ui.ctx().request_repaint();
                 }
             } else {
-                pad.shape_from = None;
+                let from = pad.shape_from.take();
+                let spread = std::mem::take(&mut pad.shape_spread);
                 if let Some(stroke) = pad.drawing_now.take() {
-                    changed = pad.drawing.add(stroke);
+                    // A click that drags out no shape picks up the ink under it instead, so a
+                    // shape just drawn can be selected and restyled without changing tools; a
+                    // click on bare page leaves no dot behind (issue #867).
+                    if spread < SHAPE_CLICK {
+                        pad.shape_rest.clear();
+                        crate::containers::let_go_of_selection(ui.ctx());
+                        if let Some(i) = from.and_then(|(x, y)| pick::at(&pad.drawing, x, y, 4.0)) {
+                            let (_, whole_ink) = notecraft_model::group::expand(&[], &pad.stroke_groups(), &[], &[i]);
+                            pad.held = whole_ink;
+                        } else {
+                            pad.held.clear();
+                        }
+                    } else {
+                        changed = pad.lay_down(stroke);
+                    }
                 }
             }
         }
@@ -1753,7 +1997,7 @@ pub fn shown_colour(colour: Rgb, dark_page: bool) -> Rgb {
 }
 
 pub fn paint_stroke(painter: &egui::Painter, origin: egui::Pos2, stroke: &Stroke) {
-    if let Some(shape) = stroke_shape(stroke, origin, 1.0 / painter.ctx().pixels_per_point(), 0.0) {
+    if let Some(shape) = stroke_shape(stroke, origin, 1.0 / painter.ctx().pixels_per_point(), 0.0, 1.0) {
         painter.add(shape);
     }
 }
@@ -1778,7 +2022,37 @@ fn scaled_shape(stroke: &Stroke, zoom: f32, dark_page: bool, feather: f32) -> Op
         dab.x *= zoom;
         dab.y *= zoom;
     }
-    stroke_shape(&scaled, egui::Pos2::ZERO, feather, SCREEN_STEP)
+    stroke_shape(&scaled, egui::Pos2::ZERO, feather, SCREEN_STEP, zoom)
+}
+
+/// How many lanes a pencil's ink is laid in across its width (issue #793).
+const TOOTH_LANES: u32 = 4;
+/// The size of the paper's tooth along a pencil stroke, in page points: about one fleck a
+/// pixel and a half at 100%, so even a thin pencil line breaks up, and larger when zoomed in.
+const TOOTH: f32 = 1.5;
+
+/// How much of a pencil's ink stays at `along`, measured in teeth of the paper from the stroke's
+/// start, on lane edge `lane`: from 0.45 to 1, the same for the same place every time, so a
+/// stroke never shimmers as it is redrawn.
+fn tooth(along: f32, lane: u32) -> f32 {
+    let s = along;
+    let cell = s.floor();
+    let f = s - cell;
+    #[allow(clippy::cast_possible_truncation)]
+    let i = cell as i64;
+    let hash = |n: i64| -> f32 {
+        #[allow(clippy::cast_sign_loss)]
+        let mut x = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(lane).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        x ^= x >> 29;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 32;
+        #[allow(clippy::cast_precision_loss)]
+        let v = (x >> 40) as f32 / (1u64 << 24) as f32;
+        v
+    };
+    let (a, b) = (hash(i), hash(i + 1));
+    let v = a + (b - a) * f;
+    0.45 + 0.55 * v
 }
 
 /// How far apart, in screen points, the points of a stroke's curve are when it is drawn at the
@@ -1790,15 +2064,41 @@ const SCREEN_THIN: f32 = 0.15;
 
 /// The shape [`paint_stroke`] paints: a ribbon with feathered edges and round caps, or a blob for
 /// a stroke of one reading. `feather` is one screen pixel, in points; `step` is how far apart the
-/// points of the curve are (the finest the ink crate allows, for nothing finer than that).
-fn stroke_shape(stroke: &Stroke, origin: egui::Pos2, feather: f32, step: f32) -> Option<egui::Shape> {
+/// points of the curve are (the finest the ink crate allows, for nothing finer than that). `zoom`
+/// is how much the stroke was scaled by, so a pencil's grain stays the size of the paper's tooth.
+fn stroke_shape(stroke: &Stroke, origin: egui::Pos2, feather: f32, step: f32, zoom: f32) -> Option<egui::Shape> {
     #[cfg(test)]
     STROKE_SHAPES.with(|n| n.set(n.get() + 1));
     let colour = egui::Color32::from_rgb(stroke.colour.0, stroke.colour.1, stroke.colour.2).gamma_multiply(stroke.tool.opacity());
-    let put = |x: f32, y: f32| egui::pos2(origin.x + x, origin.y + y);
     // The middle is worked out once, for the ribbon and for the way its ends face.
-    let (line, mut left, mut right) = shape::ribbon_every(stroke, step);
-    if step > 0.0 && line.len() > 2 {
+    let (line, left, right) = shape::ribbon_every(stroke, step);
+    if stroke.line == LineType::Solid {
+        return ribbon_shape(stroke, origin, feather, step, zoom, colour, (line, left, right));
+    }
+    // A dashed or dotted line is the same ribbon cut into pieces, so it draws as the file does.
+    let shapes: Vec<egui::Shape> = shape::pieces(stroke, &line, &left, &right)
+        .into_iter()
+        .filter_map(|piece| ribbon_shape(stroke, origin, feather, step, zoom, colour, piece))
+        .collect();
+    (!shapes.is_empty()).then_some(egui::Shape::Vec(shapes))
+}
+
+/// One stretch of a stroke's ribbon as [`stroke_shape`] paints it: a feathered ribbon with round
+/// caps, or a dot for a stretch of one point.
+#[allow(clippy::too_many_arguments)]
+fn ribbon_shape(
+    stroke: &Stroke,
+    origin: egui::Pos2,
+    feather: f32,
+    step: f32,
+    zoom: f32,
+    colour: egui::Color32,
+    (line, mut left, mut right): shape::Piece,
+) -> Option<egui::Shape> {
+    let put = |x: f32, y: f32| egui::pos2(origin.x + x, origin.y + y);
+    // A pencil keeps every point: its grain changes from one to the next (issue #793).
+    let pencil = stroke.tool == notecraft_ink::Tool::Pencil;
+    if step > 0.0 && line.len() > 2 && !pencil {
         // Drawn at the zoom it is shown at: a point both of whose edges lie within a fraction of a
         // screen point of the edge through the rest is let go. A page of long loops made millions
         // of points, most of them along stretches that are all but straight. Each edge is asked
@@ -1811,8 +2111,13 @@ fn stroke_shape(stroke: &Stroke, origin: egui::Pos2, feather: f32, step: f32) ->
         right.retain(|_| kept.next().copied().unwrap_or(true));
     }
     if left.len() < 2 {
-        // A stationary press has no ribbon; use the dot from the shared centre.
-        return line.first().map(|d| egui::Shape::circle_filled(put(d.x, d.y), shape::width_at(stroke, d.pressure) / 2.0, colour));
+        // A stationary press has no ribbon; use the dot from the shared centre. A dot of a dotted
+        // line is as wide as the ribbon is there.
+        let dot = |d: &Dab| match (stroke.line, left.first(), right.first()) {
+            (LineType::Solid, _, _) | (_, None, _) | (_, _, None) => shape::width_at(stroke, d.pressure) / 2.0,
+            (_, Some(l), Some(r)) => (l.0 - r.0).hypot(l.1 - r.1) / 2.0,
+        };
+        return line.first().map(|d| egui::Shape::circle_filled(put(d.x, d.y), dot(d), colour));
     }
     // egui smooths the edges of the shapes it builds itself, but not of a mesh: a ribbon of bare
     // triangles has hard, stair-stepped edges. So each edge gets a fringe one screen pixel wide
@@ -1821,23 +2126,38 @@ fn stroke_shape(stroke: &Stroke, origin: egui::Pos2, feather: f32, step: f32) ->
     let clear = egui::Color32::TRANSPARENT;
     let mut mesh = egui::Mesh::default();
     let mut across = egui::vec2(0.0, 1.0);
+    // A pencil's ink is laid in lanes along the stroke, each lighter or darker by the paper's
+    // tooth, so graphite shows its grain inside the line and not only at its edge (issue #793).
+    // Other tools lay one even band between the edges.
+    let lanes = if pencil { TOOTH_LANES } else { 1 };
+    let per_row = lanes + 3;
+    let mut along = 0.0;
+    let mut last_mid: Option<egui::Pos2> = None;
     for (l, r) in left.iter().zip(&right) {
         let (l, r) = (put(l.0, l.1), put(r.0, r.1));
         // From the right edge to the left; a point of no width keeps the last direction.
         if let Some(d) = Some(l - r).filter(|d| d.length() > 1e-4) {
             across = d.normalized();
         }
+        let mid = l + (r - l) / 2.0;
+        along += last_mid.map_or(0.0, |m| m.distance(mid));
+        last_mid = Some(mid);
         let half = across * (feather / 2.0);
+        let (inner_l, inner_r) = (l - half, r + half);
         mesh.colored_vertex(l + half, clear);
-        mesh.colored_vertex(l - half, colour);
-        mesh.colored_vertex(r + half, colour);
+        for k in 0..=lanes {
+            #[allow(clippy::cast_precision_loss)]
+            let t = k as f32 / lanes as f32;
+            let tint = if pencil { colour.gamma_multiply(tooth(along / (TOOTH * zoom.max(0.01)), k)) } else { colour };
+            mesh.colored_vertex(inner_l + (inner_r - inner_l) * t, tint);
+        }
         mesh.colored_vertex(r - half, clear);
     }
     #[allow(clippy::cast_possible_truncation)]
     for i in 0..(left.len() as u32 - 1) {
-        let (a, b) = (i * 4, i * 4 + 4);
-        // Left fringe, the ink between the edges, right fringe.
-        for k in 0..3 {
+        let (a, b) = (i * per_row, (i + 1) * per_row);
+        // Left fringe, the ink between the edges lane by lane, right fringe.
+        for k in 0..(per_row - 1) {
             mesh.add_triangle(a + k, a + k + 1, b + k);
             mesh.add_triangle(a + k + 1, b + k, b + k + 1);
         }
@@ -2061,6 +2381,7 @@ struct OutlineKey {
     gain: u32,
     fountain_flipped: bool,
     brush_trim: [u32; 2],
+    line: LineType,
     zoom: u32,
     feather: u32,
     dark_page: bool,
@@ -2086,6 +2407,7 @@ impl OutlineKey {
             gain: stroke.gain.to_bits(),
             fountain_flipped: stroke.fountain_flipped,
             brush_trim: stroke.brush_trim.map(f32::to_bits),
+            line: stroke.line,
             zoom: zoom.to_bits(),
             feather: feather.to_bits(),
             dark_page,
@@ -2275,6 +2597,52 @@ mod tests {
         s.dabs.push(Dab::new(x, 40.0, 0.3));
         s.dabs.push(Dab::new(x + 30.0, 40.0, 1.0));
         s
+    }
+
+    /// A hand-drawn box: a wobbly walk round four corners.
+    fn hand_box() -> Stroke {
+        let corners = [(50.0, 50.0), (250.0, 50.0), (250.0, 150.0), (50.0, 150.0), (52.0, 54.0)];
+        let mut s = Stroke::new(Tool::Pen, Rgb(0x20, 0x40, 0xa0), 3.0);
+        let mut i = 0usize;
+        for w in corners.windows(2) {
+            let (a, b): ((f32, f32), (f32, f32)) = (w[0], w[1]);
+            let n = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / 4.0).ceil().max(1.0) as usize;
+            for k in 0..n {
+                let t = k as f32 / n as f32;
+                let wobble = [0.0, 0.8, -0.6, 0.5, -0.9][i % 5];
+                i += 1;
+                s.dabs.push(Dab::new(a.0 + (b.0 - a.0) * t + wobble * 0.5, a.1 + (b.1 - a.1) * t + wobble, 0.6));
+            }
+        }
+        s
+    }
+
+    /// Issue #902: Automatic Shapes turned on with ink picked up redraws the held shapes clean,
+    /// in their colour and group, leaves writing alone, and one Undo brings back the hand.
+    #[test]
+    fn held_shapes_are_redrawn_clean_and_writing_is_left_alone() {
+        let t = TempDir::new("ink-shape-held");
+        let mut pad = Pad::of_page(t.path());
+        let mut boxed = hand_box();
+        boxed.group = 7;
+        assert!(pad.drawing.add(boxed));
+        assert!(pad.drawing.add(stroke(400.0)));
+        pad.save().expect("original ink");
+        let mut pad = Pad::of_page(t.path());
+        // The box as the page keeps it, after the round trip through the file.
+        let hand = pad.drawing.strokes[0].clone();
+        let other = pad.drawing.strokes[1].clone();
+        pad.hold_all();
+        assert_eq!(pad.holding(), 2, "everything on the page is picked up");
+        assert_eq!(pad.shape_held(), 1, "the box, not the short stroke");
+        let clean = &pad.drawing.strokes[0];
+        assert_ne!(clean.dabs, hand.dabs, "the box is redrawn");
+        assert_eq!((clean.colour, clean.group), (hand.colour, 7), "in its own colour and group");
+        assert_eq!(pad.drawing.strokes[1].dabs, other.dabs, "the other stroke is as it was");
+        assert_eq!(pad.holding(), 2, "and both stay held");
+        assert!(pad.undo());
+        assert_eq!(pad.drawing.strokes[0].dabs, hand.dabs, "one Undo brings back the hand-drawn box");
+        assert_eq!(Pad::of_page(t.path()).shape_held(), 0, "nothing held, nothing changed");
     }
 
     #[test]
@@ -2727,6 +3095,36 @@ mod tests {
         assert!(!pad.can_redo(), "a new stroke starts a new branch");
         assert!(!pad.redo());
         assert_eq!(pad.strokes(), 2);
+    }
+
+    /// Issue #793: a pencil looked like a thin grey pen. Its ink is now grainy inside the line:
+    /// the mesh's ink varies in strength along and across the stroke, while a pen's stays even,
+    /// and the same stroke draws the same grain every time.
+    #[test]
+    fn a_pencil_stroke_is_grainy_inside_and_a_pen_stroke_is_even() {
+        use notecraft_ink::{Dab, Rgb, Stroke, Tool};
+        let line = |tool| {
+            let mut s = Stroke::new(tool, Rgb(40, 40, 40), 6.0);
+            for i in 0..=60 {
+                #[allow(clippy::cast_precision_loss)]
+                s.dabs.push(Dab { x: 10.0 + i as f32 * 3.0, y: 50.0, pressure: 0.6 });
+            }
+            s
+        };
+        let alphas = |stroke: &Stroke| {
+            let Some(egui::Shape::Mesh(mesh)) = super::scaled_shape(stroke, 1.0, false, 1.0) else { panic!("a ribbon mesh") };
+            let mut seen: Vec<u8> = mesh.vertices.iter().map(|v| v.color.a()).filter(|a| *a > 0).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            seen
+        };
+        let pen = alphas(&line(Tool::Pen));
+        assert_eq!(pen.len(), 1, "a pen's ink is one even strength: {pen:?}");
+        let pencil = alphas(&line(Tool::Pencil));
+        assert!(pencil.len() > 20, "a pencil's ink varies with the paper's grain: {} strengths", pencil.len());
+        let (lightest, darkest) = (pencil[0], pencil[pencil.len() - 1]);
+        assert!(f32::from(lightest) < f32::from(darkest) * 0.6, "light specks beside dark ones: {lightest}..{darkest}");
+        assert_eq!(alphas(&line(Tool::Pencil)), pencil, "the same stroke draws the same grain again");
     }
 
     #[test]

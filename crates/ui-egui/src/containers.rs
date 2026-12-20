@@ -634,6 +634,7 @@ pub fn show(
         out.changed.blocks |= changed.blocks;
         out.changed.caret |= changed.caret;
         out.changed.columns |= changed.columns;
+        out.justified |= changed.justified;
         if let Some(mark) = changed.mark {
             out.acts.push(Act::Mark(mark));
         }
@@ -898,7 +899,8 @@ pub fn show(
         // is drawn, so a block made by clicking on the paper is seen as one and its strip and edge
         // work like any box's, unless File > Options turns that off: then it is only the caret
         // until something is written in it.
-        let outlined_empty = editing && prefs.outline_new_boxes;
+        // File > Options can hide every box's frame (#832): then a new box is not outlined either.
+        let outlined_empty = editing && prefs.outline_new_boxes && prefs.show_containers;
         let inert = holds_nothing && !outlined_empty;
         let move_enabled = !image_object && !inert;
         let move_sense = if move_enabled { Sense::click_and_drag() } else { Sense::hover() };
@@ -1012,9 +1014,12 @@ pub fn show(
         let busy = drag.dragged() || grip.dragged();
         let hovered = hovered || drag.hovered() || grip.hovered();
         let focused = drag.has_focus();
+        // With note containers hidden (#832), the pointer or the caret in a box draws nothing round it.
+        // A box picked by its strip, or being moved or sized, still shows where it is.
+        let framed = prefs.show_containers || busy || is_sel || focused;
         // A box with nothing in it and no caret is only a place and shows no edges. Once the caret is in it,
         // the edges and the strip are drawn, so a block made by clicking on the paper is seen as a block.
-        if (hovered || focused || editing || busy || is_sel) && (!holds_nothing || outlined_empty) {
+        if (hovered || focused || editing || busy || is_sel) && framed && (!holds_nothing || outlined_empty) {
             edges.push(i);
             log::trace!("render: i={} image_object={} hovered={} editing={} busy={} is_sel={}", i, image_object, hovered, editing, busy, is_sel);
             // Skip faint stroke for images; the selection affordance shows the picture boundary
@@ -2289,6 +2294,17 @@ fn dragged_to(ui: &Ui, id: egui::Id, at: (f32, f32), delta: egui::Vec2, started:
     (to_grid(free.0, step), to_grid(free.1, step))
 }
 
+fn box_drag_id() -> egui::Id {
+    egui::Id::new("container-drag-scrolls")
+}
+
+/// Whether a box, a picture or another object is being moved this pass, scrolling the page at its
+/// edges itself; a drag that selects words then leaves the scrolling to it (issue #1028).
+pub(crate) fn box_drag_this_pass(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(box_drag_id())) == Some(pass)
+}
+
 /// While a box is dragged with the pointer near the top or bottom of the view, scrolls the page
 /// that way, faster the nearer the edge the pointer is, so a box can be taken further than the
 /// window shows. Gives how far the box moves on the page with the scroll, in page points, so it
@@ -2296,6 +2312,8 @@ fn dragged_to(ui: &Ui, id: egui::Id, at: (f32, f32), delta: egui::Vec2, started:
 fn scroll_at_edges(ui: &Ui, page_top: f32, zoom: f32) -> f32 {
     /// How near the edge, in points, the pointer starts the page scrolling.
     const BAND: f32 = 48.0;
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|d| d.insert_temp(box_drag_id(), pass));
     /// Points a second, with the pointer at the edge or past it.
     const FASTEST: f32 = 1200.0;
     let view = ui.clip_rect();
